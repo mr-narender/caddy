@@ -18,10 +18,14 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -1151,5 +1155,50 @@ func TestHashSelectionForwardsResponseWriterToFallback(t *testing.T) {
 				t.Fatalf("expected no cookie to be set, got %v", cookies)
 			}
 		})
+	}
+}
+
+func TestCookieHashPolicyMaxAge(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	for i, tc := range []struct {
+		maxAge  string
+		expect  int
+		wantErr bool
+	}{
+		{maxAge: "1s", expect: 1},
+		{maxAge: "1h", expect: 3600},
+		{maxAge: "500ms", wantErr: true},
+		{maxAge: "0s", wantErr: true},
+		{maxAge: "-1h", wantErr: true},
+	} {
+		var policy CookieHashSelection
+		err := policy.UnmarshalCaddyfile(caddyfile.NewTestDispenser("cookie {\n\tmax_age " + tc.maxAge + "\n}"))
+		if (err != nil) != tc.wantErr {
+			t.Errorf("Test %d: wantErr=%v, got: %v", i, tc.wantErr, err)
+		}
+		if err != nil {
+			continue
+		}
+		if err := policy.Provision(ctx); err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+
+		w := httptest.NewRecorder()
+		policy.Select(testPool(), httptest.NewRequest(http.MethodGet, "/", nil), w)
+		if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge != tc.expect {
+			t.Errorf("Test %d: expected one cookie with Max-Age=%d, got %v", i, tc.expect, cookies)
+		}
+	}
+}
+
+// Clients would be sent to different upstreams if this changes.
+func TestHashIsStable(t *testing.T) {
+	const upstream = "10.0.0.1:8080"
+	for _, key := range []string{"", "192.168.1.100", strings.Repeat("/long/key", 50)} {
+		if got, want := hash(xxhash.New(), upstream, key), xxhash.Sum64String(upstream+key); got != want {
+			t.Errorf("hash of %q and %q = %d, want %d", upstream, key, got, want)
+		}
 	}
 }
