@@ -623,13 +623,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer finish()
 	}
 
-	// If there are listener wrappers that process tls connections but don't return a *tls.Conn, this field will be nil.
-	if r.TLS == nil {
-		if tlsConnStateFunc, ok := r.Context().Value(tlsConnectionStateFuncCtxKey).(func() *tls.ConnectionState); ok {
-			r.TLS = tlsConnStateFunc()
-		}
-	}
-
 	// enable full-duplex for HTTP/1, ensuring the entire
 	// request body gets consumed before writing the response
 	if s.EnableFullDuplex && r.ProtoMajor == 1 {
@@ -678,7 +671,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer idleReader.HandlerDone()
 		r.Body = idleReader
-		w = &readDeadlineWriter{ResponseWriter: w, reader: idleReader}
+		w = idleReader.WrapResponseWriter(w)
 	}
 	if s.WriteIdleTimeout > 0 {
 		idleWriter = &IdleTimeoutWriter{
@@ -981,7 +974,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 
 	// The host may be used in a file path. HTTP/2 and HTTP/3 don't validate
 	// :authority, and Windows trims trailing dots, so "..." can act like "..".
-	host, _, err := net.SplitHostPort(r.Host)
+	host, _, err := splitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
 	}
@@ -1013,7 +1006,7 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 	// with servers that do not; if not enforced, client could
 	// bypass by sending benign SNI then restricted Host header
 	if s.StrictSNIHost != nil && *s.StrictSNIHost && r.TLS != nil {
-		hostname, _, err := net.SplitHostPort(r.Host)
+		hostname, _, err := splitHostPort(r.Host)
 		if err != nil {
 			hostname = r.Host // OK; probably lacked port
 		}
@@ -1431,7 +1424,7 @@ func (s *Server) shouldLogRequest(r *http.Request) bool {
 	}
 
 	// strip off the port if any, logger names are host only
-	hostWithoutPort, _, err := net.SplitHostPort(r.Host)
+	hostWithoutPort, _, err := splitHostPort(r.Host)
 	if err != nil {
 		hostWithoutPort = r.Host
 	}
@@ -2099,9 +2092,6 @@ const (
 	// To refer to the underlying connection, implement a middleware plugin
 	// that RegisterConnContext during provisioning.
 	ConnCtxKey caddy.CtxKey = "conn"
-
-	// used to get the tls connection state in the context, if available
-	tlsConnectionStateFuncCtxKey caddy.CtxKey = "tls_connection_state_func"
 
 	// For tracking whether the client is a trusted proxy
 	TrustedProxyVarKey string = "trusted_proxy"

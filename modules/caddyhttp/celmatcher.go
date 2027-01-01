@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -263,11 +262,11 @@ func (m *MatchExpression) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		// quoted string; commonly quotes are used in Caddyfile to
 		// define the expression
 		m.Expr = d.Val()
-
-		// use the named matcher's name, to fill regexp
-		// matchers names by default
-		m.Name = d.GetContextString(caddyfile.MatcherNameCtxKey)
 	}
+
+	// use the named matcher's name, to fill regexp
+	// matchers names by default
+	m.Name = d.GetContextString(caddyfile.MatcherNameCtxKey)
 
 	// a matcher set holds only one expression matcher
 	if d.Next() {
@@ -797,7 +796,7 @@ func celMatchLiteral(matcher any, data ref.Val, r *http.Request) (bool, bool, er
 				}
 			case MatchHost:
 				if CELMatcherIsLiteral(v) {
-					host, _, splitErr := net.SplitHostPort(r.Host)
+					host, _, splitErr := splitHostPort(r.Host)
 					if splitErr != nil {
 						host = r.Host
 					}
