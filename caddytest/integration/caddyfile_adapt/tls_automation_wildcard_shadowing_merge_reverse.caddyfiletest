@@ -1,0 +1,119 @@
+# The *.example.com policy has more subjects than the foo.example.com policy,
+# but must still come after it, so that the wildcard does not cover
+# foo.example.com and change its issuer (see issue #8300).
+# force_automate makes foo.example.com get its own certificate.
+a.example.com, b.example.com, c.example.com {
+	tls {
+		issuer acme
+	}
+}
+
+*.example.com, other.com, third.com {
+	tls internal
+}
+
+foo.example.com, e.com {
+	tls force_automate {
+		issuer acme
+	}
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"foo.example.com",
+										"e.com"
+									]
+								}
+							],
+							"terminal": true
+						},
+						{
+							"match": [
+								{
+									"host": [
+										"a.example.com",
+										"b.example.com",
+										"c.example.com"
+									]
+								}
+							],
+							"terminal": true
+						},
+						{
+							"match": [
+								{
+									"host": [
+										"*.example.com",
+										"other.com",
+										"third.com"
+									]
+								}
+							],
+							"terminal": true
+						}
+					],
+					"tls_connection_policies": [
+						{
+							"match": {
+								"sni": [
+									"e.com",
+									"foo.example.com"
+								]
+							}
+						},
+						{}
+					]
+				}
+			}
+		},
+		"tls": {
+			"certificates": {
+				"automate": [
+					"e.com",
+					"foo.example.com"
+				]
+			},
+			"automation": {
+				"policies": [
+					{
+						"subjects": [
+							"a.example.com",
+							"b.example.com",
+							"c.example.com",
+							"e.com",
+							"foo.example.com"
+						],
+						"issuers": [
+							{
+								"module": "acme"
+							}
+						]
+					},
+					{
+						"subjects": [
+							"*.example.com",
+							"other.com",
+							"third.com"
+						],
+						"issuers": [
+							{
+								"module": "internal"
+							}
+						]
+					}
+				]
+			}
+		}
+	}
+}

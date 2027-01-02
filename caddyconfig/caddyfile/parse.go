@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.uber.org/zap"
@@ -110,6 +111,13 @@ func replaceEnvVars(input []byte) []byte {
 	return input
 }
 
+// importAncestor tracks active physical files during formatting import discovery.
+// Nodes are immutable and shared by all tokens from one import expansion.
+type importAncestor struct {
+	info   os.FileInfo
+	parent *importAncestor
+}
+
 type parser struct {
 	*Dispenser
 	block           ServerBlock // current server block being parsed
@@ -117,6 +125,11 @@ type parser struct {
 	definedSnippets map[string][]Token
 	nesting         int
 	importGraph     importGraph
+	// importObserver, when set, runs after an imported file is opened and read but
+	// before its tokens are inserted. Returning true skips token insertion. This
+	// internal hook lets FormatImports observe the parser's actual import execution
+	// and suppress physical-file cycles without duplicating parser semantics.
+	importObserver func(string, os.FileInfo, []byte, *importAncestor) (bool, error)
 }
 
 func (p *parser) parseAll() ([]ServerBlock, error) {
@@ -189,13 +202,20 @@ func (p *parser) begin() error {
 		if p.definedSnippets == nil {
 			p.definedSnippets = map[string][]Token{}
 		}
-		if _, found := p.definedSnippets[name]; found {
-			return p.Errf("redeclaration of previously declared snippet %s", name)
-		}
+		// create the error before consuming the body, so it points to the declaration
+		errRedeclared := p.Errf("redeclaration of previously declared snippet %s", name)
 		// consume all tokens til matched close brace
 		tokens, err := p.blockTokens(false)
 		if err != nil {
 			return err
+		}
+		if existing, found := p.definedSnippets[name]; found {
+			// identical copies are fine, e.g. when a file is imported twice
+			if !sameSnippet(existing, tokens) {
+				return errRedeclared
+			}
+			p.block.Keys = nil
+			return nil
 		}
 		// Just as we need to track which file the token comes from, we need to
 		// keep track of which snippet the token comes from. This is helpful
@@ -303,14 +323,21 @@ func (p *parser) blockContents() error {
 		// single-server configs don't need curly braces
 		p.cursor--
 	}
+	braced := errOpenCurlyBrace == nil
 
-	err := p.directives()
+	closed, err := p.directives(braced)
 	if err != nil {
 		return err
 	}
 
 	// only look for close curly brace if there was an opening
-	if errOpenCurlyBrace == nil {
+	if braced {
+		if !closed {
+			// the tokens ran out before the server block was closed;
+			// the current token may be the closing brace of a nested
+			// directive block, which does not close this block
+			return p.EOFErr()
+		}
 		err = p.closeCurlyBrace()
 		if err != nil {
 			return err
@@ -323,20 +350,26 @@ func (p *parser) blockContents() error {
 // directives parses through all the lines for directives
 // and it expects the next token to be the first
 // directive. It goes until EOF or closing curly brace
-// which ends the server block.
-func (p *parser) directives() error {
+// which ends the server block. It reports whether it
+// stopped at the closing curly brace of a braced server
+// block (braced); a closing curly brace is an error if
+// the server block was not opened with one.
+func (p *parser) directives(braced bool) (bool, error) {
 	for p.Next() {
 		// end of server block
 		if isCloseCurlyBrace(p.Token()) {
+			if !braced {
+				return false, p.Err("Unexpected '}' because no matching opening brace")
+			}
 			// p.nesting has already been decremented
-			break
+			return true, nil
 		}
 
 		// special case: import directive replaces tokens during parse-time
 		if p.Val() == "import" {
 			err := p.doImport(1)
 			if err != nil {
-				return err
+				return false, err
 			}
 			p.cursor-- // cursor is advanced when we continue, so roll back one more
 			continue
@@ -347,11 +380,11 @@ func (p *parser) directives() error {
 		// and which ends at the end of the line or at the end of
 		// the block that is opened at the end of the line)
 		if err := p.directive(); err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	return nil
+	return false, nil
 }
 
 // doImport swaps out the import directive and its argument
@@ -361,6 +394,8 @@ func (p *parser) directives() error {
 // other words, call Next() to access the first token that was
 // imported.
 func (p *parser) doImport(nesting int) error {
+	start := p.cursor
+
 	// syntax checks
 	if !p.NextArg() {
 		return p.ArgErr()
@@ -407,10 +442,6 @@ func (p *parser) doImport(nesting int) error {
 		}
 	}
 
-	// splice out the import directive and its arguments
-	// (2 tokens, plus the length of args)
-	tokensBefore := p.tokens[:p.cursor-1-len(args)-len(blockTokens)]
-	tokensAfter := p.tokens[p.cursor+1:]
 	var importedTokens []Token
 	var nodes []string
 
@@ -425,46 +456,23 @@ func (p *parser) doImport(nesting int) error {
 		// make path relative to the file of the _token_ being processed rather
 		// than current working directory (issue #867) and then use glob to get
 		// list of matching filenames
-		absFile, err := caddy.FastAbs(p.Dispenser.File())
+		matches, globPattern, err := resolveImportGlob(p.Dispenser.File(), importPattern)
 		if err != nil {
-			return p.Errf("Failed to get absolute path of file: %s: %v", p.Dispenser.File(), err)
-		}
-
-		var matches []string
-		var globPattern string
-		if !filepath.IsAbs(importPattern) {
-			globPattern = filepath.Join(filepath.Dir(absFile), importPattern)
-		} else {
-			globPattern = importPattern
-		}
-		if strings.Count(globPattern, "*") > 1 || strings.Count(globPattern, "?") > 1 ||
-			(strings.Contains(globPattern, "[") && strings.Contains(globPattern, "]")) {
-			// See issue #2096 - a pattern with many glob expansions can hang for too long
-			return p.Errf("Glob pattern may only contain one wildcard (*), but has others: %s", globPattern)
-		}
-		matches, err = filepath.Glob(globPattern)
-		if err != nil {
-			return p.Errf("Failed to use import pattern %s: %v", importPattern, err)
+			return p.WrapErr(err)
 		}
 		if len(matches) == 0 {
 			if strings.ContainsAny(globPattern, "*?[]") {
 				caddy.Log().Warn("No files matching import glob pattern", zap.String("pattern", importPattern))
 			} else {
-				return p.Errf("File to import not found: %s", importPattern)
-			}
-		} else {
-			// See issue #5295 - should skip any files that start with a . when iterating over them.
-			sep := string(filepath.Separator)
-			segGlobPattern := strings.Split(globPattern, sep)
-			if strings.HasPrefix(segGlobPattern[len(segGlobPattern)-1], "*") {
-				var tmpMatches []string
-				for _, m := range matches {
-					seg := strings.Split(m, sep)
-					if !strings.HasPrefix(seg[len(seg)-1], ".") {
-						tmpMatches = append(tmpMatches, m)
-					}
+				// filepath.Glob ignores file system errors (it only
+				// returns ErrBadPattern), so a file that exists but
+				// cannot be accessed - e.g. permission denied - looks
+				// the same as a missing file. Stat the path directly
+				// so the real error is reported instead (issue #8161).
+				if _, err := os.Stat(globPattern); err != nil && !os.IsNotExist(err) {
+					return p.Errf("Failed to import file %s: %v", importPattern, err)
 				}
-				matches = tmpMatches
+				return p.Errf("File to import not found: %s", importPattern)
 			}
 		}
 
@@ -503,18 +511,23 @@ func (p *parser) doImport(nesting int) error {
 	// golang for range slice return a copy of value
 	// similarly, append also copy value
 	for i, token := range importedTokens {
+		if p.importObserver != nil && p.definedSnippets[importPattern] != nil {
+			// A snippet executes in its caller's ancestry, not the ancestry
+			// of the file expansion where it was originally declared.
+			token.importAncestry = p.Token().importAncestry
+		}
 		// update the token's imports to refer to import directive filename, line number and snippet name if there is one
 		if token.snippetName != "" {
-			token.imports = append(token.imports, fmt.Sprintf("%s:%d (import %s)", p.File(), p.Line(), token.snippetName))
+			token.imports = append(slices.Concat(p.Token().imports, token.imports), fmt.Sprintf("%s:%d (import %s)", p.File(), p.Line(), token.snippetName))
 		} else {
-			token.imports = append(token.imports, fmt.Sprintf("%s:%d (import)", p.File(), p.Line()))
+			token.imports = append(slices.Concat(p.Token().imports, token.imports), fmt.Sprintf("%s:%d (import)", p.File(), p.Line()))
 		}
 
 		// naive way of determine snippets, as snippets definition can only follow name + block
 		// format, won't check for nesting correctness or any other error, that's what parser does.
 		if !maybeSnippet && nesting == 0 {
 			// first of the line
-			if i == 0 || isNextOnNewLine(tokensCopy[len(tokensCopy)-1], token) {
+			if len(tokensCopy) == 0 || isNextOnNewLine(tokensCopy[len(tokensCopy)-1], token) {
 				index = 0
 			} else {
 				index++
@@ -560,7 +573,21 @@ func (p *parser) doImport(nesting int) error {
 			if maybeSnippet {
 				tokensCopy = append(tokensCopy, token)
 			} else {
-				tokensCopy = append(tokensCopy, tokensToAdd...)
+				if i > 0 && importedTokens[i-1].Text == token.Text && !isNextOnNewLine(importedTokens[i-1], importedTokens[i]) {
+					return fmt.Errorf("%s is used more than once on the same line, at %s:%d", token.Text, token.File, token.Line)
+				}
+
+				// Every copy of a block has the same line numbers, so tell them
+				// apart by import chain, or a repeated {block} would be parsed
+				// as a continuation of the previous one.
+				placeholder := fmt.Sprintf("%s:%d (import %s)", token.File, token.Line, token.Text)
+				for _, blockToken := range tokensToAdd {
+					blockToken.imports = append(slices.Clip(blockToken.imports), placeholder)
+					if p.importObserver != nil {
+						blockToken.importAncestry = token.importAncestry
+					}
+					tokensCopy = append(tokensCopy, blockToken)
+				}
 			}
 			continue
 		}
@@ -583,9 +610,11 @@ func (p *parser) doImport(nesting int) error {
 	}
 
 	// splice the imported tokens in the place of the import statement
-	// and rewind cursor so Next() will land on first imported token
-	p.tokens = append(tokensBefore, append(tokensCopy, tokensAfter...)...)
-	p.cursor -= len(args) + len(blockTokens) + 1
+	// and rewind cursor so Next() will land on first imported token; this
+	// moves the tokens after it in place, since copying them for each
+	// import is slow
+	p.tokens = slices.Replace(p.tokens, start, p.cursor+1, tokensCopy...)
+	p.cursor = start
 
 	return nil
 }
@@ -605,6 +634,9 @@ func (p *parser) expandImportsInBlock(tokens []Token) ([]Token, error) {
 		Dispenser:       NewDispenser(tokens),
 		definedSnippets: p.definedSnippets,
 		importGraph:     p.importGraph,
+		// Carry the observer so callers watching import execution (such as
+		// FormatImports) also see files imported from inside a named route.
+		importObserver: p.importObserver,
 	}
 
 	// Loop through the tokens. We only care about import directives that
@@ -634,15 +666,29 @@ func (p *parser) doSingleImport(importFile string) ([]Token, error) {
 	}
 	defer file.Close()
 
-	if info, err := file.Stat(); err != nil {
+	info, err := file.Stat()
+	if err != nil {
 		return nil, p.Errf("Could not import %s: %v", importFile, err)
-	} else if info.IsDir() {
+	}
+	if info.IsDir() {
 		return nil, p.Errf("Could not import %s: is a directory", importFile)
 	}
 
 	input, err := io.ReadAll(file)
 	if err != nil {
 		return nil, p.Errf("Could not read imported file %s: %v", importFile, err)
+	}
+	// Notify only after a successful read so observers receive bytes and metadata
+	// from the same open descriptor. A skipped cyclic import contributes no
+	// tokens at this occurrence.
+	if p.importObserver != nil {
+		skip, err := p.importObserver(importFile, info, input, p.Token().importAncestry)
+		if err != nil {
+			return nil, p.Errf("Could not import %s: %v", importFile, err)
+		}
+		if skip {
+			return nil, nil
+		}
 	}
 
 	// only warning in case of empty files
@@ -662,8 +708,13 @@ func (p *parser) doSingleImport(importFile string) ([]Token, error) {
 	if err != nil {
 		return nil, p.Errf("Failed to get absolute path of file: %s: %v", importFile, err)
 	}
+	var ancestry *importAncestor
+	if p.importObserver != nil {
+		ancestry = &importAncestor{info: info, parent: p.Token().importAncestry}
+	}
 	for i := range importedTokens {
 		importedTokens[i].File = filename
+		importedTokens[i].importAncestry = ancestry
 	}
 
 	return importedTokens, nil
@@ -779,6 +830,27 @@ func (p *parser) isSnippet() (bool, string) {
 	return false, ""
 }
 
+// sameSnippet reports whether two snippet bodies have the same meaning:
+// the same tokens, split into lines the same way, with any relative
+// imports resolving from the same directory.
+func sameSnippet(a, b []Token) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Text != b[i].Text || a[i].wasQuoted != b[i].wasQuoted {
+			return false
+		}
+		if i > 0 && isNextOnNewLine(a[i-1], a[i]) != isNextOnNewLine(b[i-1], b[i]) {
+			return false
+		}
+		if a[i].Text == "import" && filepath.Dir(a[i].File) != filepath.Dir(b[i].File) {
+			return false
+		}
+	}
+	return true
+}
+
 // read and store everything in a block for later replay.
 func (p *parser) blockTokens(retainCurlies bool) ([]Token, error) {
 	// block must have curlies.
@@ -855,6 +927,54 @@ func (s Segment) Directive() string {
 		return s[0].Text
 	}
 	return ""
+}
+
+// resolveImportGlob resolves importPattern relative to importerFile into a
+// list of matching file paths. It handles making the pattern absolute (issue
+// #867), enforces the single-wildcard limit (issue #2096), runs filepath.Glob,
+// and skips dot-files for glob matches (issue #5295). It returns the matched
+// paths, the resolved glob pattern (so callers can distinguish glob vs literal
+// for warning/error purposes), and any hard error. Empty-match handling (the
+// Warn vs "not found" decision) is left to the caller.
+func resolveImportGlob(importerFile, importPattern string) (matches []string, globPattern string, err error) {
+	absFile, err := caddy.FastAbs(importerFile)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to get absolute path of file: %s: %v", importerFile, err)
+	}
+
+	if !filepath.IsAbs(importPattern) {
+		globPattern = filepath.Join(filepath.Dir(absFile), importPattern)
+	} else {
+		globPattern = importPattern
+	}
+
+	if strings.Count(globPattern, "*") > 1 || strings.Count(globPattern, "?") > 1 ||
+		(strings.Contains(globPattern, "[") && strings.Contains(globPattern, "]")) {
+		// See issue #2096 - a pattern with many glob expansions can hang for too long
+		return nil, globPattern, fmt.Errorf("glob pattern may only contain one wildcard (*), but has others: %s", globPattern)
+	}
+
+	matches, err = filepath.Glob(globPattern)
+	if err != nil {
+		return nil, globPattern, fmt.Errorf("failed to use import pattern %s: %v", importPattern, err)
+	}
+
+	// See issue #5295 - skip files that start with a . when the last path
+	// segment of the glob pattern starts with *.
+	sep := string(filepath.Separator)
+	segGlobPattern := strings.Split(globPattern, sep)
+	if strings.HasPrefix(segGlobPattern[len(segGlobPattern)-1], "*") {
+		var filtered []string
+		for _, m := range matches {
+			seg := strings.Split(m, sep)
+			if !strings.HasPrefix(seg[len(seg)-1], ".") {
+				filtered = append(filtered, m)
+			}
+		}
+		matches = filtered
+	}
+
+	return matches, globPattern, nil
 }
 
 // spanOpen and spanClose are used to bound spans that

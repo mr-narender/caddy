@@ -17,10 +17,8 @@ package httpcaddyfile
 import (
 	"encoding/json"
 	"maps"
-	"net"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
@@ -56,9 +54,10 @@ var defaultDirectiveOrder = []string{
 	"skip_log", // TODO: deprecated, renamed to log_skip
 	"log_skip",
 	"log_name",
+	"log_level",
 
 	"header",
-	"copy_response_headers", // only in reverse_proxy's handle_response
+	"copy_response_headers", // only in reverse_proxy or intercept handle_response
 	"request_body",
 	"timeouts", // wraps the response writer, so keep it close to the real writer, ahead of encode/push/etc.
 
@@ -89,7 +88,7 @@ var defaultDirectiveOrder = []string{
 	// handlers that typically respond to requests
 	"abort",
 	"error",
-	"copy_response", // only in reverse_proxy's handle_response
+	"copy_response", // only in reverse_proxy or intercept handle_response
 	"respond",
 	"metrics",
 	"reverse_proxy",
@@ -225,6 +224,14 @@ type Helper struct {
 // Option gets the option keyed by name.
 func (h Helper) Option(name string) any {
 	return h.options[name]
+}
+
+// IsNamedRoute returns true if the directive is in a named route.
+// Named routes are adapted before the site blocks, with their own
+// State, so values a directive keeps in State aren't shared with
+// the site blocks.
+func (h Helper) IsNamedRoute() bool {
+	return h.parentBlock.IsNamedRoute
 }
 
 // Caddyfiles returns the list of config files from
@@ -377,10 +384,16 @@ func parseSegmentAsConfig(h Helper) ([]ConfigValue, error) {
 			segments = append(segments, h.NextSegment())
 		}
 
-		// copy existing matcher definitions so we can augment
-		// new ones that are defined only in this scope
-		matcherDefs := make(map[string]caddy.ModuleMap, len(h.matcherDefs))
-		maps.Copy(matcherDefs, h.matcherDefs)
+		// matchers defined in this scope must not leak to the parent scope,
+		// so copy the existing definitions, but only if there are any to add
+		// (a site can have thousands of matchers and handle blocks)
+		matcherDefs := h.matcherDefs
+		if slices.ContainsFunc(segments, func(seg caddyfile.Segment) bool {
+			return strings.HasPrefix(seg.Directive(), matcherPrefix)
+		}) {
+			matcherDefs = make(map[string]caddy.ModuleMap, len(h.matcherDefs))
+			maps.Copy(matcherDefs, h.matcherDefs)
+		}
 
 		// find and extract any embedded matcher definitions in this scope
 		for i := 0; i < len(segments); i++ {
@@ -465,6 +478,15 @@ func sortRoutes(routes []ConfigValue, order []string) {
 			return dirPositions[iDir] < dirPositions[jDir]
 		}
 
+		// some directives involve setting values which can overwrite
+		// each other, so it makes most sense to reverse the order so
+		// that the least-specific matcher is first, allowing the last
+		// matching one to win; we swap i and j instead of using !,
+		// so matchers that can't be compared keep their order
+		if iDir == "vars" || iDir == "log_level" {
+			i, j = j, i
+		}
+
 		// directives are the same; sub-sort by path matcher length if there's
 		// only one matcher set and one path (this is a very common case and
 		// usually -- but not always -- helpful/expected, oh well; user can
@@ -535,15 +557,7 @@ func sortRoutes(routes []ConfigValue, order []string) {
 			return len(iRoute.MatcherSetsRaw) > 0 && len(jRoute.MatcherSetsRaw) == 0
 		}()
 
-		// some directives involve setting values which can overwrite
-		// each other, so it makes most sense to reverse the order so
-		// that the least-specific matcher is first, allowing the last
-		// matching one to win
-		if iDir == "vars" {
-			return !sortByPath
-		}
-
-		// everything else is most-specific matcher first
+		// most-specific matcher first (or last for vars and log_level, see above)
 		return sortByPath
 	})
 }
@@ -563,9 +577,8 @@ type serverBlock struct {
 // server block is interpreted to effectively match all hosts. An empty
 // string is never added to the slice.
 //
-// If loggerMode is true, then the non-standard ports of keys will be
-// joined to the hostnames. This is to effectively match the Host
-// header of requests that come in for that key.
+// If loggerMode is true, the hostnames are returned even if there
+// is also a key with an empty hostname portion.
 //
 // The resulting slice is not sorted but will never have duplicates.
 func (sb serverBlock) hostsFromKeys(loggerMode bool) []string {
@@ -581,14 +594,7 @@ func (sb serverBlock) hostsFromKeys(loggerMode bool) []string {
 			// never append an empty string
 			continue
 		}
-		if loggerMode &&
-			addr.Port != "" &&
-			addr.Port != strconv.Itoa(caddyhttp.DefaultHTTPPort) &&
-			addr.Port != strconv.Itoa(caddyhttp.DefaultHTTPSPort) {
-			hostMap[net.JoinHostPort(addr.Host, addr.Port)] = struct{}{}
-		} else {
-			hostMap[addr.Host] = struct{}{}
-		}
+		hostMap[addr.Host] = struct{}{}
 	}
 
 	// convert map to slice

@@ -15,11 +15,12 @@
 package httpcaddyfile
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"sort"
@@ -104,7 +105,7 @@ func (st ServerType) Setup(
 	// with actual identifiers used by Caddy
 	replacer := NewShorthandReplacer()
 
-	originalServerBlocks, err = st.extractNamedRoutes(originalServerBlocks, options, &warnings, replacer)
+	originalServerBlocks, err = st.extractNamedRoutes(originalServerBlocks, options, &warnings, replacer, gc)
 	if err != nil {
 		return nil, warnings, err
 	}
@@ -266,7 +267,7 @@ func (st ServerType) Setup(
 			customLogs = append(customLogs, namedCustomLog{
 				name: caddy.DefaultLoggerName,
 				log: &caddy.CustomLog{
-					BaseLog: caddy.BaseLog{Level: zap.DebugLevel.CapitalString()},
+					Level: zap.DebugLevel.CapitalString(),
 				},
 			})
 		}
@@ -328,6 +329,7 @@ func (st ServerType) Setup(
 		}
 		cfg.Admin.Config.Persist = new(bool)
 	}
+	warnIfAdminAddress(cfg.Admin, servers, &warnings)
 
 	if len(customLogs) > 0 {
 		if cfg.Logging == nil {
@@ -477,11 +479,11 @@ func (ServerType) extractNamedRoutes(
 	options map[string]any,
 	warnings *[]caddyconfig.Warning,
 	replacer ShorthandReplacer,
+	gc counter,
 ) ([]serverBlock, error) {
 	namedRoutes := map[string]*caddyhttp.Route{}
 	namedRouteInvokes := map[string][]string{}
 
-	gc := counter{new(int)}
 	state := make(map[string]any)
 
 	// copy the server blocks so we can
@@ -533,7 +535,7 @@ func (ServerType) extractNamedRoutes(
 
 		if len(subroute.Routes) == 1 && len(subroute.Routes[0].MatcherSetsRaw) == 0 {
 			// if there's only one route with no matcher, then we can simplify
-			route.HandlersRaw = append(route.HandlersRaw, subroute.Routes[0].HandlersRaw[0])
+			route = subroute.Routes[0]
 		} else {
 			// otherwise we need the whole subroute
 			route.HandlersRaw = []json.RawMessage{caddyconfig.JSONModuleObject(handler, "handler", subroute.CaddyModule().ID.Name(), h.warnings)}
@@ -591,16 +593,13 @@ func (st *ServerType) serversFromPairings(
 		// have the same host bound to the same interface (listener
 		// address), otherwise their routes will improperly be added
 		// to the same server (see issue #4635)
-		for j, sblock1 := range p.serverBlocks {
-			for _, key := range sblock1.block.GetKeysText() {
-				for k, sblock2 := range p.serverBlocks {
-					if k == j {
-						continue
-					}
-					if slices.Contains(sblock2.block.GetKeysText(), key) {
-						return nil, fmt.Errorf("ambiguous site definition: %s", key)
-					}
+		blockOfKey := make(map[string]int)
+		for j, sblock := range p.serverBlocks {
+			for _, key := range sblock.block.GetKeysText() {
+				if other, ok := blockOfKey[key]; ok && other != j {
+					return nil, fmt.Errorf("ambiguous site definition: %s", key)
 				}
+				blockOfKey[key] = j
 			}
 		}
 
@@ -734,7 +733,7 @@ func (st *ServerType) serversFromPairings(
 		})
 
 		var hasCatchAllTLSConnPolicy, addressQualifiesForTLS bool
-		var emptyConnPolicies caddytls.ConnectionPolicies
+		var clientAuthOffPolicies caddytls.ConnectionPolicies
 		autoHTTPSWillAddConnPolicy := srv.AutoHTTPS == nil || !srv.AutoHTTPS.Disabled
 
 		// if needed, the ServerLogConfig is initialized beforehand so
@@ -804,7 +803,12 @@ func (st *ServerType) serversFromPairings(
 			if cpVals, ok := sblock.pile["tls.connection_policy"]; ok {
 				// tls connection policies
 				for _, cpVal := range cpVals {
-					cp := cpVal.Value.(*caddytls.ConnectionPolicy)
+					// Policies are parsed once per original server block. Each listener
+					// rewrites and consolidates them independently.
+					cp, err := cloneConnectionPolicy(cpVal.Value.(*caddytls.ConnectionPolicy))
+					if err != nil {
+						return nil, fmt.Errorf("cloning TLS connection policy: %v", err)
+					}
 
 					// make sure the policy covers all hostnames from the block
 					for _, h := range hosts {
@@ -830,6 +834,11 @@ func (st *ServerType) serversFromPairings(
 						cp.FallbackSNI = fallbackSNI
 					}
 
+					clientAuthOff := cp.ClientAuthentication != nil && !cp.ClientAuthentication.Active()
+					if clientAuthOff {
+						cp.ClientAuthentication = nil
+					}
+
 					// only append this policy if it actually changes something,
 					// or if the configuration explicitly automates certs for
 					// these names (this is necessary to hoist a connection policy
@@ -840,25 +849,10 @@ func (st *ServerType) serversFromPairings(
 					if !cp.SettingsEmpty() || mapContains(forceAutomatedNames, hosts) {
 						srv.TLSConnPolicies = append(srv.TLSConnPolicies, cp)
 						hasCatchAllTLSConnPolicy = len(hosts) == 0
-					} else if len(hosts) > 0 {
-						emptyConnPolicies = append(emptyConnPolicies, cp)
+					} else if clientAuthOff && len(hosts) > 0 {
+						clientAuthOffPolicies = append(clientAuthOffPolicies, cp)
 					}
 				}
-			} else if specificHosts := slices.DeleteFunc(
-				slices.Clone(hosts),
-				func(h string) bool { return h == "" || strings.Contains(h, "*") },
-			); len(specificHosts) > 0 {
-				// site blocks with no TLS connection policy of their own may
-				// still need an empty policy hoisted above a wildcard policy
-				// that requires client authentication, or that requirement
-				// would apply to their more specific hostnames too - see the
-				// hoisting loop below and issue #7860
-				slices.Sort(specificHosts)
-				emptyConnPolicies = append(emptyConnPolicies, &caddytls.ConnectionPolicy{
-					MatchersRaw: caddy.ModuleMap{
-						"sni": caddyconfig.JSON(specificHosts, warnings),
-					},
-				})
 			}
 
 			for _, addr := range sblock.parsedKeys {
@@ -946,10 +940,7 @@ func (st *ServerType) serversFromPairings(
 				}
 				sort.SliceStable(errorSubrouteVals, func(i, j int) bool {
 					sri, srj := errorSubrouteVals[i].Value.(*caddyhttp.Subroute), errorSubrouteVals[j].Value.(*caddyhttp.Subroute)
-					if len(sri.Routes[0].MatcherSetsRaw) == 0 && len(srj.Routes[0].MatcherSetsRaw) != 0 {
-						return false
-					}
-					return true
+					return len(sri.Routes[0].MatcherSetsRaw) != 0 && len(srj.Routes[0].MatcherSetsRaw) == 0
 				})
 				errorsSubroute := &caddyhttp.Subroute{}
 				for _, val := range errorSubrouteVals {
@@ -987,12 +978,7 @@ func (st *ServerType) serversFromPairings(
 					}
 				} else {
 					// otherwise, map each host to the logger name
-					for _, h := range sblockLogHosts {
-						// strip the port from the host, if any
-						host, _, err := net.SplitHostPort(h)
-						if err != nil {
-							host = h
-						}
+					for _, host := range sblockLogHosts {
 						if srv.Logs.LoggerNames == nil {
 							srv.Logs.LoggerNames = make(map[string]caddyhttp.StringArray)
 						}
@@ -1025,8 +1011,8 @@ func (st *ServerType) serversFromPairings(
 			return nil, err
 		}
 
-		// hostnames whose site blocks configure no TLS settings of their own
-		// still need shielding if a policy matching a wildcard hostname would
+		// hostnames whose site blocks turn client auth off, but have no other
+		// connection settings, need shielding if a wildcard policy would
 		// otherwise impose CLIENT AUTHENTICATION on them. Because connection
 		// policies are first-match, the shield hoisted above the wildcard
 		// policy must be a COPY of that policy with only client_authentication
@@ -1057,7 +1043,7 @@ func (st *ServerType) serversFromPairings(
 		// policy must not match the hostnames belonging to another, or it
 		// would lift their client-auth requirement too
 		shieldedHosts := make([][]string, len(srv.TLSConnPolicies))
-		for _, ecp := range emptyConnPolicies {
+		for _, ecp := range clientAuthOffPolicies {
 			hosts, ok := sniNames(ecp, "", warnings)
 			if !ok {
 				continue // no SNI matcher to reason about
@@ -1127,6 +1113,19 @@ func (st *ServerType) serversFromPairings(
 	}
 
 	return servers, nil
+}
+
+func cloneConnectionPolicy(cp *caddytls.ConnectionPolicy) (*caddytls.ConnectionPolicy, error) {
+	encoded, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+
+	cloned := new(caddytls.ConnectionPolicy)
+	if err := json.Unmarshal(encoded, cloned); err != nil {
+		return nil, err
+	}
+	return cloned, nil
 }
 
 // sniNames returns the server names a connection policy's sni matcher matches.
@@ -1206,6 +1205,17 @@ func detectConflictingSchemes(srv *caddyhttp.Server, serverBlocks []serverBlock,
 	return nil
 }
 
+// joinJSONStringLists joins two non-empty JSON lists of strings. It doesn't
+// decode them, since that is slow if a list grows by one thousands of times.
+func joinJSONStringLists(a, b json.RawMessage) (json.RawMessage, bool) {
+	for _, list := range []json.RawMessage{a, b} {
+		if !bytes.HasPrefix(list, []byte(`["`)) || !bytes.HasSuffix(list, []byte(`"]`)) {
+			return nil, false
+		}
+	}
+	return slices.Concat(a[:len(a)-1], []byte(","), b[1:]), true
+}
+
 // consolidateConnPolicies sorts any catch-all policy to the end, removes empty TLS connection
 // policies, and combines equivalent ones for a cleaner overall output.
 func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.ConnectionPolicies, error) {
@@ -1222,8 +1232,14 @@ func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.Connecti
 				continue
 			}
 
+			// compare the matchers first, without reflection: this runs for
+			// every pair of policies, and there can be thousands of them
+			sameMatchers := maps.EqualFunc(cps[i].MatchersRaw, cps[j].MatchersRaw, func(a, b json.RawMessage) bool {
+				return bytes.Equal(a, b)
+			})
+
 			// if they're exactly equal in every way, just keep one of them
-			if reflect.DeepEqual(cps[i], cps[j]) {
+			if sameMatchers && reflect.DeepEqual(cps[i], cps[j]) {
 				cps = slices.Delete(cps, j, j+1)
 				i--
 				break
@@ -1233,34 +1249,18 @@ func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.Connecti
 			// by their matchers, and the matchers are specifically just ServerName ("sni") matchers
 			// (by far the most common), we can combine them into a single policy
 			if i == j-1 && len(cps[i].MatchersRaw) == 1 && len(cps[j].MatchersRaw) == 1 {
-				if iSNIMatcherJSON, ok := cps[i].MatchersRaw["sni"]; ok {
-					if jSNIMatcherJSON, ok := cps[j].MatchersRaw["sni"]; ok {
-						// position of policies and the matcher criteria check out; if settings are
-						// the same, then we can combine the policies; we have to unmarshal and
-						// remarshal the matchers though
-						if cps[i].SettingsEqual(*cps[j]) {
-							var iSNIMatcher caddytls.MatchServerName
-							if err := json.Unmarshal(iSNIMatcherJSON, &iSNIMatcher); err == nil {
-								var jSNIMatcher caddytls.MatchServerName
-								if err := json.Unmarshal(jSNIMatcherJSON, &jSNIMatcher); err == nil {
-									iSNIMatcher = append(iSNIMatcher, jSNIMatcher...)
-									cps[i].MatchersRaw["sni"], err = json.Marshal(iSNIMatcher)
-									if err != nil {
-										return nil, fmt.Errorf("recombining SNI matchers: %v", err)
-									}
-									cps = slices.Delete(cps, j, j+1)
-									i--
-									break
-								}
-							}
-						}
-					}
+				names, ok := joinJSONStringLists(cps[i].MatchersRaw["sni"], cps[j].MatchersRaw["sni"])
+				if ok && cps[i].SettingsEqual(*cps[j]) {
+					cps[i].MatchersRaw["sni"] = names
+					cps = slices.Delete(cps, j, j+1)
+					i--
+					break
 				}
 			}
 
 			// if they have the same matcher, try to reconcile each field: either they must
 			// be identical, or we have to be able to combine them safely
-			if reflect.DeepEqual(cps[i].MatchersRaw, cps[j].MatchersRaw) {
+			if sameMatchers {
 				if len(cps[i].ALPN) > 0 &&
 					len(cps[j].ALPN) > 0 &&
 					!reflect.DeepEqual(cps[i].ALPN, cps[j].ALPN) {
@@ -1273,8 +1273,7 @@ func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.Connecti
 					return nil, fmt.Errorf("two policies with same match criteria have conflicting cipher suites: %v vs. %v",
 						cps[i].CipherSuites, cps[j].CipherSuites)
 				}
-				if cps[i].ClientAuthentication == nil &&
-					cps[j].ClientAuthentication != nil &&
+				if cps[i].ClientAuthentication != nil && cps[j].ClientAuthentication != nil &&
 					!reflect.DeepEqual(cps[i].ClientAuthentication, cps[j].ClientAuthentication) {
 					return nil, fmt.Errorf("two policies with same match criteria have conflicting client auth configuration: %+v vs. %+v",
 						cps[i].ClientAuthentication, cps[j].ClientAuthentication)
@@ -1849,6 +1848,41 @@ func listenersUseAnyPortOtherThan(addresses []string, otherPort string) bool {
 		}
 	}
 	return false
+}
+
+// warnIfAdminAddress adds a warning for each server listener that uses
+// the address of the admin endpoint, because both can bind to it.
+func warnIfAdminAddress(admin *caddy.AdminConfig, servers map[string]*caddyhttp.Server, warnings *[]caddyconfig.Warning) {
+	adminListen := caddy.DefaultAdminListen
+	if admin != nil {
+		if admin.Disabled {
+			return
+		}
+		adminListen = cmp.Or(admin.Listen, adminListen)
+	}
+	adminAddr, err := caddy.ParseNetworkAddress(adminListen)
+	if err != nil {
+		return // may contain a runtime placeholder
+	}
+	isWildcard := func(host string) bool {
+		ip, err := netip.ParseAddr(host)
+		return host == "" || (err == nil && ip.IsUnspecified())
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(servers)) {
+		for _, listen := range servers[name].Listen {
+			addr, err := caddy.ParseNetworkAddress(listen)
+			if err != nil || addr.Network != adminAddr.Network ||
+				adminAddr.StartPort < addr.StartPort || adminAddr.StartPort > addr.EndPort {
+				continue
+			}
+			if addr.Host == adminAddr.Host || isWildcard(addr.Host) || isWildcard(adminAddr.Host) {
+				*warnings = append(*warnings, caddyconfig.Warning{
+					Message: fmt.Sprintf("a site listens on %s, which is also used by the admin endpoint (%s); requests may go to either of them", listen, adminAddr),
+				})
+			}
+		}
+	}
 }
 
 func mapContains[K comparable, V any](m map[K]V, keys []K) bool {

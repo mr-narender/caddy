@@ -70,9 +70,8 @@ func Main() {
 	}
 
 	if err := defaultFactory.Build().Execute(); err != nil {
-		var exitError *exitError
-		if errors.As(err, &exitError) {
-			os.Exit(exitError.ExitCode)
+		if exitErr, ok := errors.AsType[*exitError](err); ok {
+			os.Exit(exitErr.ExitCode)
 		}
 		os.Exit(1)
 	}
@@ -243,9 +242,10 @@ func loadConfigWithLogger(logger *zap.Logger, configFile, adapterName string) ([
 
 // watchConfigFile watches the config file at filename for changes
 // and reloads the config if the file was updated. This function
-// blocks indefinitely; it only quits if the poller has errors for
-// long enough time. The filename passed in must be the actual
-// config file used, not one to be discovered.
+// blocks indefinitely; if the config cannot be loaded, the current
+// config is kept and polling continues until it can be. The filename
+// passed in must be the actual config file used, not one to be
+// discovered.
 // Each second the config files is loaded and parsed into an object
 // and is compared to the last config object that was loaded
 func watchConfigFile(filename, adapterName string) {
@@ -273,14 +273,21 @@ func watchConfigFile(filename, adapterName string) {
 	logger().Info("watching config file for changes")
 
 	// begin poller
+	var lastErr string
 	//nolint:staticcheck
 	for range time.Tick(1 * time.Second) {
 		// get current config
 		newCfg, _, _, err := loadConfigWithLogger(nil, filename, adapterName)
 		if err != nil {
-			logger().Error("unable to load latest config", zap.Error(err))
-			return
+			// the file may be invalid or missing only until the next
+			// save, so keep watching, but don't repeat the same error
+			if err.Error() != lastErr {
+				logger().Error("unable to load latest config", zap.Error(err))
+				lastErr = err.Error()
+			}
+			continue
 		}
+		lastErr = ""
 
 		// if it hasn't changed, nothing to do
 		if bytes.Equal(lastCfg, newCfg) {
@@ -418,25 +425,26 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			return nil, fmt.Errorf("invalid value on line %d: whitespace before value: '%s'", lineNumber, val)
 		}
 
-		// remove any trailing comment after value
-		if commentStart, _, found := strings.Cut(val, "#"); found {
-			val = strings.TrimRight(commentStart, " \t")
-		}
-
-		// quoted value: support newlines
+		// Only a leading quote starts a quoted value.
 		if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, "'") {
-			quote := string(val[0])
-			for !strings.HasSuffix(line, quote) || strings.HasSuffix(line, `\`+quote) {
-				val = strings.ReplaceAll(val, `\`+quote, quote)
+			quote := val[0]
+			startLine := lineNumber
+			var value strings.Builder
+			val = val[1:]
+			for !appendEnvLine(&value, val, quote) {
 				if !scanner.Scan() {
-					break
+					if err := scanner.Err(); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("unterminated quoted value starting on line %d", startLine)
 				}
 				lineNumber++
-				line = strings.ReplaceAll(scanner.Text(), `\`+quote, quote)
-				val += "\n" + line
+				value.WriteByte('\n')
+				val = scanner.Text()
 			}
-			val = strings.TrimPrefix(val, quote)
-			val = strings.TrimSuffix(val, quote)
+			val = value.String()
+		} else if before, _, found := strings.Cut(val, "#"); found {
+			val = strings.TrimRight(before, " \t")
 		}
 
 		envMap[key] = val
@@ -447,6 +455,30 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 	}
 
 	return envMap, nil
+}
+
+// appendEnvLine appends one line of a quoted value and reports whether
+// it found the closing quote, optionally followed by a comment.
+func appendEnvLine(value *strings.Builder, line string, quote byte) bool {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			if i+1 < len(line) {
+				i++
+				// Only unescape the matching quote. Preserve backslash pairs.
+				if line[i] != quote {
+					value.WriteByte('\\')
+				}
+			}
+		case quote:
+			rest := strings.TrimLeft(line[i+1:], " \t")
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return true
+			}
+		}
+		value.WriteByte(line[i])
+	}
+	return false
 }
 
 func printEnvironment() {

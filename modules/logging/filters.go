@@ -24,7 +24,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"go.uber.org/zap/zapcore"
 
@@ -50,6 +49,66 @@ func init() {
 // a field in a log entry.
 type LogFieldFilter interface {
 	Filter(zapcore.Field) zapcore.Field
+}
+
+// filterStrings handles the string representations used by zap.Any and by
+// request placeholders. Always copy slices: they may belong to a certificate
+// or to another request's log fields.
+func filterStrings(in zapcore.Field, filter func(string) string) zapcore.Field {
+	var array internal.LoggableStringArray
+	switch value := in.Interface.(type) {
+	case internal.LoggableStringArray:
+		array = value
+	case []string:
+		array = value
+	case []net.IP:
+		array = make(internal.LoggableStringArray, len(value))
+		for i, ip := range value {
+			array[i] = ip.String()
+		}
+	case []*url.URL:
+		array = make(internal.LoggableStringArray, len(value))
+		for i, uri := range value {
+			if uri != nil {
+				array[i] = uri.String()
+			}
+		}
+	case zapcore.ArrayMarshaler:
+		in.Interface = filteredStringArray{value, filter}
+		return in
+	default:
+		in.String = filter(in.String)
+		return in
+	}
+	result := make(internal.LoggableStringArray, len(array))
+	for i, s := range array {
+		result[i] = filter(s)
+	}
+	in.Type = zapcore.ArrayMarshalerType
+	in.Interface = result
+	return in
+}
+
+type filteredStringArray struct {
+	array  zapcore.ArrayMarshaler
+	filter func(string) string
+}
+
+func (a filteredStringArray) MarshalLogArray(enc zapcore.ArrayEncoder) error {
+	return a.array.MarshalLogArray(filteredStringArrayEncoder{enc, a.filter})
+}
+
+type filteredStringArrayEncoder struct {
+	zapcore.ArrayEncoder
+	filter func(string) string
+}
+
+func (enc filteredStringArrayEncoder) AppendString(s string) {
+	enc.ArrayEncoder.AppendString(enc.filter(s))
+}
+
+func (enc filteredStringArrayEncoder) AppendByteString(s []byte) {
+	enc.ArrayEncoder.AppendString(enc.filter(string(s)))
 }
 
 // DeleteFilter is a Caddy log field filter that
@@ -102,17 +161,7 @@ func (f *HashFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field with the replacement value.
 func (f *HashFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
-		newArray := make(internal.LoggableStringArray, len(array))
-		for i, s := range array {
-			newArray[i] = hash(s)
-		}
-		in.Interface = newArray
-	} else {
-		in.String = hash(in.String)
-	}
-
-	return in
+	return filterStrings(in, hash)
 }
 
 // ReplaceFilter is a Caddy log field filter that
@@ -151,10 +200,12 @@ func (f *ReplaceFilter) Filter(in zapcore.Field) zapcore.Field {
 // list of IP addresses, where all of the values
 // will be masked.
 type IPMaskFilter struct {
-	// The IPv4 mask, as a subnet size CIDR.
+	// The IPv4 mask, as a subnet size CIDR. If unset (0),
+	// IPv4 addresses are masked entirely (0.0.0.0).
 	IPv4MaskRaw int `json:"ipv4_cidr,omitempty"`
 
-	// The IPv6 mask, as a subnet size CIDR.
+	// The IPv6 mask, as a subnet size CIDR. If unset (0),
+	// IPv6 addresses are masked entirely (::).
 	IPv6MaskRaw int `json:"ipv6_cidr,omitempty"`
 
 	v4Mask net.IPMask
@@ -172,6 +223,10 @@ func (IPMaskFilter) CaddyModule() caddy.ModuleInfo {
 // UnmarshalCaddyfile sets up the module from Caddyfile tokens.
 func (m *IPMaskFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // consume filter name
+
+	// these are only the defaults of the Caddyfile, because
+	// in JSON, an unset size can't be distinguished from 0
+	m.IPv4MaskRaw, m.IPv6MaskRaw = 16, 32
 
 	args := d.RemainingArgs()
 	if len(args) > 2 {
@@ -224,36 +279,23 @@ func (m *IPMaskFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Provision parses m's IP masks, from integers.
 func (m *IPMaskFilter) Provision(ctx caddy.Context) error {
-	parseRawToMask := func(rawField int, bitLen int) net.IPMask {
-		if rawField == 0 {
-			return nil
-		}
-
-		// we assume the int is a subnet size CIDR
-		// e.g. "16" being equivalent to masking the last
-		// two bytes of an ipv4 address, like "255.255.0.0"
-		return net.CIDRMask(rawField, bitLen)
+	if m.IPv4MaskRaw < 0 || m.IPv4MaskRaw > 32 {
+		return fmt.Errorf("invalid IPv4 mask: %d (must be between 0 and 32)", m.IPv4MaskRaw)
+	}
+	if m.IPv6MaskRaw < 0 || m.IPv6MaskRaw > 128 {
+		return fmt.Errorf("invalid IPv6 mask: %d (must be between 0 and 128)", m.IPv6MaskRaw)
 	}
 
-	m.v4Mask = parseRawToMask(m.IPv4MaskRaw, 32)
-	m.v6Mask = parseRawToMask(m.IPv6MaskRaw, 128)
+	// an unset size is a /0, which masks the whole address
+	m.v4Mask = net.CIDRMask(m.IPv4MaskRaw, 32)
+	m.v6Mask = net.CIDRMask(m.IPv6MaskRaw, 128)
 
 	return nil
 }
 
 // Filter filters the input field.
 func (m IPMaskFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
-		newArray := make(internal.LoggableStringArray, len(array))
-		for i, s := range array {
-			newArray[i] = m.mask(s)
-		}
-		in.Interface = newArray
-	} else {
-		in.String = m.mask(in.String)
-	}
-
-	return in
+	return filterStrings(in, m.mask)
 }
 
 func (m IPMaskFilter) mask(s string) string {
@@ -408,7 +450,15 @@ func (m QueryFilter) Filter(in zapcore.Field) zapcore.Field {
 }
 
 func (m QueryFilter) processQueryString(s string) string {
-	u, err := url.Parse(s)
+	parse := url.Parse
+	if strings.HasPrefix(s, "/") {
+		// parse a request-target like the server does. Browsers and most
+		// clients strip a #fragment before sending, but a client that
+		// sends a raw '#' has it kept in the query by the server
+		// (url.ParseRequestURI does not split it off), so filter it too
+		parse = url.ParseRequestURI
+	}
+	u, err := parse(s)
 	if err != nil {
 		return s
 	}
@@ -667,25 +717,38 @@ func (m SetCookieFilter) Filter(in zapcore.Field) zapcore.Field {
 }
 
 func (m SetCookieFilter) filterLine(line string) (string, bool) {
-	cookie, err := http.ParseSetCookie(line)
-	if err != nil {
+	// Don't use http.ParseSetCookie, since it rejects some values that browsers
+	// accept, like JSON, which would then be logged unfiltered.
+	pair, _, _ := strings.Cut(line, ";")
+	name, value, ok := strings.Cut(pair, "=")
+	if !ok {
 		return line, true
 	}
 
+	// find the value, without any spaces and quotes around it
+	value = strings.TrimLeft(value, " \t")
+	start := len(pair) - len(value)
+	value = strings.TrimRight(value, " \t")
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+		start++
+	}
+	before, after := line[:start], line[start+len(value):]
+
 	for _, a := range m.Actions {
-		if cookie.Name != a.Name {
+		if strings.TrimSpace(name) != a.Name {
 			continue
 		}
 
 		switch a.Type {
 		case replaceAction:
-			return replaceSetCookieValue(line, cookie, a.Value), true
+			return before + a.Value + after, true
 
 		case hashAction:
 			// A Set-Cookie-based deletion may still have an empty value
 			// (for example with Max-Age=0). As with the existing hash filter,
 			// hashing an empty value yields the SHA-256 prefix "e3b0c442".
-			return replaceSetCookieValue(line, cookie, hash(cookie.Value)), true
+			return before + hash(value) + after, true
 
 		case deleteAction:
 			return "", false
@@ -693,48 +756,6 @@ func (m SetCookieFilter) filterLine(line string) (string, bool) {
 	}
 
 	return line, true
-}
-
-// replaceSetCookieValue keeps the original Set-Cookie suffix verbatim and only
-// swaps out the leading cookie value after ParseSetCookie has identified it.
-func replaceSetCookieValue(line string, cookie *http.Cookie, newValue string) string {
-	// Only operate on the first Set-Cookie segment: "name=value".
-	headEnd := strings.IndexByte(line, ';')
-	if headEnd == -1 {
-		headEnd = len(line)
-	}
-
-	head := line[:headEnd]
-	eq := strings.IndexByte(head, '=')
-	if eq == -1 {
-		return line
-	}
-
-	name := strings.TrimSpace(head[:eq])
-	if name != cookie.Name {
-		return line
-	}
-
-	// Preserve the original spacing around the value so the logged header stays
-	// as close as possible to the original input.
-	rawValue := head[eq+1:]
-	trimmedValue := strings.TrimSpace(rawValue)
-	leadingWhitespaceLen := len(rawValue) - len(strings.TrimLeftFunc(rawValue, unicode.IsSpace))
-	trailingWhitespaceLen := len(rawValue) - len(strings.TrimRightFunc(rawValue, unicode.IsSpace))
-
-	replacement := newValue
-	// If the original cookie value was quoted, keep the replacement quoted too.
-	if cookie.Quoted && len(trimmedValue) >= 2 && trimmedValue[0] == '"' && trimmedValue[len(trimmedValue)-1] == '"' {
-		replacement = `"` + newValue + `"`
-	}
-
-	// Rebuild only the first "name=value" pair and keep the attribute suffix
-	// byte-for-byte unchanged.
-	return line[:eq+1] +
-		rawValue[:leadingWhitespaceLen] +
-		replacement +
-		rawValue[len(rawValue)-trailingWhitespaceLen:] +
-		line[headEnd:]
 }
 
 // RegexpFilter is a Caddy log field filter that
@@ -786,17 +807,9 @@ func (m *RegexpFilter) Provision(ctx caddy.Context) error {
 
 // Filter filters the input field with the replacement value if it matches the regexp.
 func (f *RegexpFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
-		newArray := make(internal.LoggableStringArray, len(array))
-		for i, s := range array {
-			newArray[i] = f.regexp.ReplaceAllString(s, f.Value)
-		}
-		in.Interface = newArray
-	} else {
-		in.String = f.regexp.ReplaceAllString(in.String, f.Value)
-	}
-
-	return in
+	return filterStrings(in, func(s string) string {
+		return f.regexp.ReplaceAllString(s, f.Value)
+	})
 }
 
 // regexpFilterOperation represents a single regexp operation
@@ -956,17 +969,7 @@ func (f *MultiRegexpFilter) Validate() error {
 // Filter applies all regexp operations sequentially to the input field.
 // Input is sanitized and validated for security.
 func (f *MultiRegexpFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
-		newArray := make(internal.LoggableStringArray, len(array))
-		for i, s := range array {
-			newArray[i] = f.processString(s)
-		}
-		in.Interface = newArray
-	} else {
-		in.String = f.processString(in.String)
-	}
-
-	return in
+	return filterStrings(in, f.processString)
 }
 
 // processString applies all regexp operations to a single string with input validation.

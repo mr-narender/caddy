@@ -15,6 +15,7 @@
 package httpcaddyfile
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -53,6 +54,7 @@ func init() {
 	RegisterHandlerDirective("skip_log", parseLogSkip)
 	RegisterHandlerDirective("log_skip", parseLogSkip)
 	RegisterHandlerDirective("log_name", parseLogName)
+	RegisterHandlerDirective("log_level", parseLogLevel)
 }
 
 // parseBind parses the bind directive. Syntax:
@@ -90,7 +92,7 @@ func parseBind(h Helper) ([]ConfigValue, error) {
 //	    ciphers   <cipher_suites...>
 //	    curves    <curves...>
 //	    client_auth {
-//	        mode                   [request|require|verify_if_given|require_and_verify]
+//	        mode                   [off|request|require|verify_if_given|require_and_verify]
 //	        trust_pool             <module_name> [...]
 //	        trusted_leaf_cert      <base64_der>
 //	        trusted_leaf_cert_file <filename>
@@ -185,8 +187,11 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 		tag, ok := tlsCertTags[certFilename]
 		if !ok {
 			// haven't seen this cert file yet, let's give it a tag
-			// and add a loader for it
-			tag = fmt.Sprintf("cert%d", len(tlsCertTags))
+			// and add a loader for it; the tag must not depend on the order
+			// of certs in the config, because cached certs keep their old
+			// tags across reloads (see #8530); the filename is hashed since
+			// it may have placeholders, which are only replaced in the loader
+			tag = fmt.Sprintf("cert_%x", sha256.Sum256([]byte(certFilename)))[:21]
 			fileLoader = append(fileLoader, caddytls.CertKeyFilePair{
 				Certificate: certFilename,
 				Key:         keyFilename,
@@ -241,9 +246,17 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 			}
 
 		case "client_auth":
-			cp.ClientAuthentication = &caddytls.ClientAuthentication{}
-			if err := cp.ClientAuthentication.UnmarshalCaddyfile(h.NewFromNextSegment()); err != nil {
+			segment := h.NewFromNextSegment()
+			cp.ClientAuthentication = new(caddytls.ClientAuthentication)
+			if err := cp.ClientAuthentication.UnmarshalCaddyfile(segment); err != nil {
 				return nil, err
+			}
+			if cp.ClientAuthentication.Mode == "off" {
+				// leave it empty but non-nil, to tell "off" from unspecified
+				cp.ClientAuthentication.Mode = ""
+				if cp.ClientAuthentication.Active() {
+					return nil, segment.Err("client_auth mode off cannot be combined with other client authentication options")
+				}
 			}
 		case "alpn":
 			args := h.RemainingArgs()
@@ -710,13 +723,16 @@ func parseVars(h Helper) (caddyhttp.MiddlewareHandler, error) {
 func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next() // consume directive name
 	if !h.NextArg() {
-		return nil, h.ArgErr()
+		return nil, h.Err("redir needs a target; a path as the first argument is a matcher, so to redirect to a path, use: redir * /path")
 	}
 	to := h.Val()
 
 	var code string
 	if h.NextArg() {
 		code = h.Val()
+	}
+	if h.NextArg() {
+		return nil, h.Errf("unexpected argument '%s'", h.Val())
 	}
 
 	var body string
@@ -729,20 +745,19 @@ func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 		code = "302"
 
 	case "html":
-		// Script tag comes first since that will better imitate a redirect in the browser's
-		// history, but the meta tag is a fallback for most non-JS clients.
+		// Browsers replace the current page in the history, like for a normal redirect.
+		// Placeholders are escaped by the handler because the content type is HTML.
 		const metaRedir = `<!DOCTYPE html>
 <html>
 	<head>
 		<title>Redirecting...</title>
-		<script>window.location.replace("%s");</script>
-		<meta http-equiv="refresh" content="0; URL='%s'">
+		<meta http-equiv="refresh" content="0; url=%s">
 	</head>
 	<body>Redirecting to <a href="%s">%s</a>...</body>
 </html>
 `
 		safeTo := html.EscapeString(to)
-		body = fmt.Sprintf(metaRedir, safeTo, safeTo, safeTo, safeTo)
+		body = fmt.Sprintf(metaRedir, safeTo, safeTo, safeTo)
 		hdr = http.Header{"Content-Type": []string{"text/html; charset=utf-8"}}
 		code = "200" // don't redirect non-browser clients
 
@@ -927,6 +942,7 @@ func parseInvoke(h Helper) (caddyhttp.MiddlewareHandler, error) {
 //	    hostnames <hostnames...>
 //	    output <writer_module> ...
 //	    core   <core_module> ...
+//	    otlp
 //	    format <encoder_module> ...
 //	    level  <level>
 //	}
@@ -1105,14 +1121,20 @@ func parseLogHelper(h Helper, globalLogNames map[string]struct{}) ([]ConfigValue
 
 			cl.Sampling = sampling
 
-		case "core":
+		case "core", "otlp":
 			if err := assertUnique(h.Val()); err != nil {
 				return nil, err
 			}
-			if !h.NextArg() {
-				return nil, h.ArgErr()
+			if cl.CoreRaw != nil {
+				return nil, h.Err("'core' and 'otlp' cannot be used in the same log block")
 			}
 			moduleName := h.Val()
+			if moduleName == "core" {
+				if !h.NextArg() {
+					return nil, h.ArgErr()
+				}
+				moduleName = h.Val()
+			}
 			moduleID := "caddy.logging.cores." + moduleName
 			unm, err := caddyfile.UnmarshalModule(h.Dispenser, moduleID)
 			if err != nil {
@@ -1252,4 +1274,26 @@ func parseLogName(h Helper) (caddyhttp.MiddlewareHandler, error) {
 	return caddyhttp.VarsMiddleware{
 		caddyhttp.AccessLoggerNameVarKey: h.RemainingArgs(),
 	}, nil
+}
+
+// parseLogLevel parses the log_level directive. Syntax:
+//
+//	log_level [<matcher>] <level>
+//
+// The level overrides the access log severity for matching requests.
+// Supported levels are DEBUG, INFO, WARN, and ERROR (case-insensitive).
+func parseLogLevel(h Helper) (caddyhttp.MiddlewareHandler, error) {
+	h.Next() // consume directive name
+	args := h.RemainingArgs()
+	if len(args) != 1 {
+		return nil, h.ArgErr()
+	}
+	if h.NextBlock(0) {
+		return nil, h.Err("log_level directive does not accept blocks")
+	}
+	level, err := zapcore.ParseLevel(args[0])
+	if err != nil || level < zapcore.DebugLevel || level > zapcore.ErrorLevel {
+		return nil, h.Errf("invalid log level %q: expected DEBUG, INFO, WARN, or ERROR", args[0])
+	}
+	return caddyhttp.VarsMiddleware{caddyhttp.LogLevelVar: level.String()}, nil
 }
