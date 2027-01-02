@@ -19,8 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -110,7 +111,7 @@ func (slc ServerLogConfig) wrapLogger(logger *zap.Logger, req *http.Request) []*
 	}
 
 	// get the hostname from the request, with the port number stripped
-	host, _, err := net.SplitHostPort(req.Host)
+	host, _, err := splitHostPort(req.Host)
 	if err != nil {
 		host = req.Host
 	}
@@ -133,6 +134,9 @@ func (slc ServerLogConfig) wrapLogger(logger *zap.Logger, req *http.Request) []*
 }
 
 func (slc ServerLogConfig) getLoggerHosts(host string) []string {
+	// hostnames are case insensitive, keys were lowercased during provisioning
+	host = strings.ToLower(host)
+
 	// try the exact hostname first
 	if hosts, ok := slc.LoggerNames[host]; ok {
 		return hosts
@@ -152,6 +156,29 @@ func (slc ServerLogConfig) getLoggerHosts(host string) []string {
 	}
 
 	return []string{slc.DefaultLoggerName}
+}
+
+// normalizeLoggerNames lowercases the hostname keys of LoggerNames
+// because hostnames are case-insensitive. When two keys differ only
+// by case, their logger names are merged
+func (slc *ServerLogConfig) normalizeLoggerNames() {
+	if len(slc.LoggerNames) == 0 {
+		return
+	}
+	normalized := make(map[string]StringArray, len(slc.LoggerNames))
+	// iterate in sorted order so merged logger names are deterministic
+	for _, host := range slices.Sorted(maps.Keys(slc.LoggerNames)) {
+		lowerHost := strings.ToLower(host)
+		merged := normalized[lowerHost]
+		for _, name := range slc.LoggerNames[host] {
+			if !slices.Contains(merged, name) {
+				merged = append(merged, name)
+			}
+		}
+		// keep empty mappings, they disable logging for the host
+		normalized[lowerHost] = merged
+	}
+	slc.LoggerNames = normalized
 }
 
 func (slc *ServerLogConfig) clone() *ServerLogConfig {
@@ -204,8 +231,7 @@ func (sa *StringArray) UnmarshalJSON(b []byte) error {
 // If err is a HandlerError, the returned values will
 // have richer information.
 func errLogValues(err error) (status int, msg string, fields func() []zapcore.Field) {
-	var handlerErr HandlerError
-	if errors.As(err, &handlerErr) {
+	if handlerErr, ok := errors.AsType[HandlerError](err); ok {
 		status = handlerErr.StatusCode
 		if handlerErr.Err == nil {
 			msg = err.Error()
@@ -284,6 +310,10 @@ const (
 	// Variable name used to indicate that this request
 	// should be omitted from the access logs
 	LogSkipVar string = "log_skip"
+
+	// LogLevelVar is the request variable used to override access log severity.
+	// Supported string values are DEBUG, INFO, WARN, and ERROR (case-insensitive).
+	LogLevelVar string = "log_level"
 
 	// For adding additional fields to the access logs
 	ExtraLogFieldsCtxKey caddy.CtxKey = "extra_log_fields"

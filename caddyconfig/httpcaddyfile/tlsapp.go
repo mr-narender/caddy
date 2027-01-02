@@ -23,9 +23,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/caddyserver/certmagic"
 	"github.com/mholt/acmez/v3/acme"
+	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -235,6 +237,23 @@ func (st ServerType) buildTLSApp(
 			hostsNotHTTP := sblock.hostsFromKeysNotHTTP(httpPort)
 			sort.Strings(hostsNotHTTP) // solely for deterministic test results
 
+			// these are for names that aren't known yet, but the policy will only
+			// apply to the hostnames if the block also has a catch-all address
+			if len(hostsNotHTTP) > 0 {
+				catchAll := slices.IndexFunc(sblock.parsedKeys, func(addr Address) bool {
+					return addr.Host == "" && addr.Scheme != "http" && addr.Port != httpPort
+				})
+				for _, opt := range []struct{ class, name string }{
+					{"tls.on_demand", "on_demand"},
+					{"tls.cert_manager", "get_certificate"},
+				} {
+					if _, ok := sblock.pile[opt.class]; ok && catchAll >= 0 {
+						return nil, warnings, fmt.Errorf("%s in this site block would only apply to %s, not to the catch-all address %s; put %[3]s in its own site block",
+							opt.name, strings.Join(hostsNotHTTP, ", "), sblock.parsedKeys[catchAll].Original)
+					}
+				}
+			}
+
 			// associate our new automation policy with this server block's hosts
 			ap.SubjectsRaw = hostsNotHTTP
 
@@ -339,25 +358,37 @@ func (st ServerType) buildTLSApp(
 		tlsApp.Resolvers = globalResolvers.([]string)
 	}
 
+	// set up session ticket options from Caddyfile
+	if sessionTickets, ok := options["session_tickets"].(*caddytls.SessionTicketService); ok {
+		tlsApp.SessionTickets = sessionTickets
+	}
+
 	// set up ECH from Caddyfile options
 	if ech, ok := options["ech"].(*caddytls.ECH); ok {
 		tlsApp.EncryptedClientHello = ech
 
 		// outer server names will need certificates, so make sure they're included
-		// in an automation policy for them that applies any global options
+		// in an automation policy for them that applies any global options. A name
+		// that a site block's policy already covers keeps that policy, because a
+		// second policy for it would be rejected as ambiguous or picked ahead of
+		// the site's.
 		ap, err := newBaseAutomationPolicy(options, warnings, true)
 		if err != nil {
 			return nil, warnings, err
 		}
 		for _, cfg := range ech.Configs {
-			if cfg.PublicName != "" {
-				ap.SubjectsRaw = append(ap.SubjectsRaw, cfg.PublicName)
+			if cfg.PublicName == "" || automationPolicyCoversName(tlsApp.Automation, cfg.PublicName) {
+				continue
 			}
+			ap.SubjectsRaw = append(ap.SubjectsRaw, cfg.PublicName)
 		}
-		if tlsApp.Automation == nil {
-			tlsApp.Automation = new(caddytls.AutomationConfig)
+		// without subjects, the policy would apply to every name as a catch-all
+		if len(ap.SubjectsRaw) > 0 {
+			if tlsApp.Automation == nil {
+				tlsApp.Automation = new(caddytls.AutomationConfig)
+			}
+			tlsApp.Automation.Policies = append(tlsApp.Automation.Policies, ap)
 		}
-		tlsApp.Automation.Policies = append(tlsApp.Automation.Policies, ap)
 	}
 
 	// if the storage clean interval is a boolean, then it's "off" to disable cleaning
@@ -413,8 +444,14 @@ func (st ServerType) buildTLSApp(
 	if !slices.Contains(autoHTTPS, "off") && !slices.Contains(autoHTTPS, "disable_certs") {
 		for h := range httpsHostsSharedWithHostlessKey {
 			al = append(al, h)
-			if !certmagic.SubjectQualifiesForPublicCert(h) {
+			if certmagic.SubjectQualifiesForPublicCert(h) {
+				continue
+			}
+			// if its site block has a policy for it already, a second one would be ambiguous
+			if ap := automationPolicyForSubject(tlsApp.Automation, h); ap == nil {
 				internalAP.SubjectsRaw = append(internalAP.SubjectsRaw, h)
+			} else if len(ap.Issuers) == 0 {
+				ap.IssuersRaw = internalAP.IssuersRaw
 			}
 		}
 	}
@@ -443,7 +480,7 @@ func (st ServerType) buildTLSApp(
 			// adapting would fail outright. The name still belongs in the
 			// automate loader, since a site block served only over HTTP does
 			// not get its certificate managed by auto-HTTPS.
-			if automationPolicyExistsForSubject(tlsApp.Automation, name) {
+			if automationPolicyForSubject(tlsApp.Automation, name) != nil {
 				continue
 			}
 			if certmagic.SubjectQualifiesForPublicCert(name) {
@@ -942,16 +979,35 @@ func appendUniqueStrings(existing []string, additions ...string) []string {
 	return existing
 }
 
-// automationPolicyExistsForSubject reports whether some automation policy
-// already names subject. Subjects are compared exactly, which is the same
-// comparison the adapter uses to reject overlapping policies; a catch-all
-// policy names no subjects and so never matches.
-func automationPolicyExistsForSubject(automation *caddytls.AutomationConfig, subject string) bool {
+// automationPolicyForSubject returns the automation policy that names
+// subject, if any. It is an exact match on purpose, the same comparison the
+// adapter uses to reject overlapping policies; a catch-all policy names no
+// subjects and so never matches.
+func automationPolicyForSubject(automation *caddytls.AutomationConfig, subject string) *caddytls.AutomationPolicy {
+	if automation != nil {
+		for _, ap := range automation.Policies {
+			if slices.Contains(ap.SubjectsRaw, subject) {
+				return ap
+			}
+		}
+	}
+	return nil
+}
+
+// automationPolicyCoversName reports whether some automation policy with
+// subjects would be selected for the ECH public name at runtime. The TLS app
+// trims and lowercases public names, then picks a policy for each one with
+// certmagic.MatchWildcard, so a wildcard or differently cased subject covers
+// it too. A catch-all policy names no subjects and so never matches.
+func automationPolicyCoversName(automation *caddytls.AutomationConfig, publicName string) bool {
 	if automation == nil {
 		return false
 	}
+	name := strings.ToLower(strings.TrimSpace(publicName))
 	return slices.ContainsFunc(automation.Policies, func(ap *caddytls.AutomationPolicy) bool {
-		return slices.Contains(ap.SubjectsRaw, subject)
+		return slices.ContainsFunc(ap.SubjectsRaw, func(subj string) bool {
+			return subjectMatches(name, subj)
+		})
 	})
 }
 
@@ -1052,6 +1108,38 @@ func consolidateAutomationPolicies(aps []*caddytls.AutomationPolicy) []*caddytls
 		return len(aps[i].SubjectsRaw) > len(aps[j].SubjectsRaw)
 	})
 
+	// policies can overlap without one being a subset of the other, so also
+	// move each policy before any that covers one of its subjects by wildcard
+	for i := 0; i < len(aps); i++ {
+		next := slices.IndexFunc(aps[i:], func(ap *caddytls.AutomationPolicy) bool {
+			coversOthers := len(ap.SubjectsRaw) == 0 || slices.ContainsFunc(ap.SubjectsRaw, func(subj string) bool {
+				return strings.Contains(subj, "*")
+			})
+			return !coversOthers || !slices.ContainsFunc(aps[i:], func(other *caddytls.AutomationPolicy) bool {
+				return automationPolicyMustPrecede(other, ap)
+			})
+		})
+		if next < 0 {
+			// the subjects of a policy need different positions, so split one up
+			// and try again; this always works with a single subject in each policy
+			next = slices.IndexFunc(aps[i:], func(ap *caddytls.AutomationPolicy) bool {
+				return len(ap.SubjectsRaw) > 1
+			})
+			var split []*caddytls.AutomationPolicy
+			for _, subj := range aps[i+next].SubjectsRaw {
+				ap := *aps[i+next]
+				ap.SubjectsRaw = []string{subj}
+				split = append(split, &ap)
+			}
+			aps = slices.Replace(aps, i+next, i+next+1, split...)
+			i--
+			continue
+		}
+		ap := aps[i+next]
+		copy(aps[i+1:i+next+1], aps[i:i+next])
+		aps[i] = ap
+	}
+
 	emptyAPCount := 0
 	origLenAPs := len(aps)
 	// compute the number of empty policies (disregarding subjects) - see #4128
@@ -1096,7 +1184,9 @@ outer:
 		// compare only with next policies; we sorted by specificity so we must not delete earlier policies
 		for j := i + 1; j < len(aps); j++ {
 			// if they're exactly equal in every way, just keep one of them
-			if reflect.DeepEqual(aps[i], aps[j]) {
+			// (comparing the subjects first is much faster with many policies)
+			if slices.Equal(aps[i].SubjectsRaw, aps[j].SubjectsRaw) &&
+				reflect.DeepEqual(aps[i], aps[j]) {
 				aps = slices.Delete(aps, j, j+1)
 				// must re-evaluate current i against next j; can't skip it!
 				// even if i decrements to -1, will be incremented to 0 immediately
@@ -1110,14 +1200,7 @@ outer:
 			// otherwise the one without any subjects (a catch-all) would be
 			// eaten up by the one with subjects; and if both have subjects, we
 			// need to combine their lists
-			if automationPoliciesHaveSameIssuers(aps[i], aps[j]) &&
-				reflect.DeepEqual(aps[i].ManagersRaw, aps[j].ManagersRaw) &&
-				bytes.Equal(aps[i].StorageRaw, aps[j].StorageRaw) &&
-				aps[i].MustStaple == aps[j].MustStaple &&
-				aps[i].KeyType == aps[j].KeyType &&
-				aps[i].OnDemand == aps[j].OnDemand &&
-				aps[i].ReusePrivateKeys == aps[j].ReusePrivateKeys &&
-				aps[i].RenewalWindowRatio == aps[j].RenewalWindowRatio {
+			if automationPoliciesHaveSameSettings(aps[i], aps[j]) {
 				if len(aps[i].SubjectsRaw) > 0 && len(aps[j].SubjectsRaw) == 0 {
 					// later policy (at j) has no subjects ("catch-all"), so we can
 					// remove the identical-but-more-specific policy that comes first
@@ -1126,12 +1209,16 @@ outer:
 					// j is catch-all, we cannot remove policy i because that would
 					// cause example.com to be served by the less specific policy for
 					// '*.com', which might be different (yes we've seen this happen)
-					if automationPolicyShadows(i, aps) >= j {
+					shadowed := slices.ContainsFunc(aps[i+1:j], func(ap *caddytls.AutomationPolicy) bool {
+						return automationPolicyMustPrecede(aps[i], ap)
+					})
+					if !shadowed {
 						aps = slices.Delete(aps, i, i+1)
 						i--
 						continue outer
 					}
-				} else {
+				} else if !automationPolicyMergeShadows(i, j, aps) {
+					// merge only if it won't change which policy handles a name
 					// avoid repeated subjects
 					for _, subj := range aps[j].SubjectsRaw {
 						if !slices.Contains(aps[i].SubjectsRaw, subj) {
@@ -1148,6 +1235,44 @@ outer:
 	return aps
 }
 
+// automationPolicyMustPrecede returns true if a has a subject that b covers
+// with a less specific one, and it matters which of the two is used.
+func automationPolicyMustPrecede(a, b *caddytls.AutomationPolicy) bool {
+	if len(b.SubjectsRaw) == 0 {
+		return len(a.SubjectsRaw) > 0
+	}
+	return slices.ContainsFunc(b.SubjectsRaw, func(bSubj string) bool {
+		return strings.Contains(bSubj, "*") && slices.ContainsFunc(a.SubjectsRaw, func(aSubj string) bool {
+			return !strings.EqualFold(subjectToASCII(aSubj), subjectToASCII(bSubj)) && subjectMatches(aSubj, bSubj)
+		})
+	}) && !automationPoliciesHaveSameSettings(a, b)
+}
+
+// subjectMatches returns true if subj is covered by wildcard. Names are
+// compared as Punycode, like the TLS app does when it picks a policy.
+func subjectMatches(subj, wildcard string) bool {
+	subj, wildcard = subjectToASCII(subj), subjectToASCII(wildcard)
+	// with many sites, hardly any pair matches, and comparing
+	// the end of the names rules most of them out quickly
+	suffix := wildcard[strings.LastIndexByte(wildcard, '*')+1:]
+	return len(subj) >= len(suffix) &&
+		strings.EqualFold(subj[len(subj)-len(suffix):], suffix) &&
+		certmagic.MatchWildcard(subj, wildcard)
+}
+
+// subjectToASCII returns subj as Punycode if it has other characters than ASCII.
+func subjectToASCII(subj string) string {
+	for i := range len(subj) {
+		if subj[i] >= utf8.RuneSelf {
+			if ascii, err := idna.ToASCII(strings.ToLower(subj)); err == nil {
+				return ascii
+			}
+			break
+		}
+	}
+	return subj
+}
+
 // automationPolicyIsSubset returns true if a's subjects are a subset
 // of b's subjects.
 func automationPolicyIsSubset(a, b *caddytls.AutomationPolicy) bool {
@@ -1159,7 +1284,7 @@ func automationPolicyIsSubset(a, b *caddytls.AutomationPolicy) bool {
 	}
 	for _, aSubj := range a.SubjectsRaw {
 		inSuperset := slices.ContainsFunc(b.SubjectsRaw, func(bSubj string) bool {
-			return certmagic.MatchWildcard(aSubj, bSubj)
+			return subjectMatches(aSubj, bSubj)
 		})
 		if !inSuperset {
 			return false
@@ -1183,6 +1308,36 @@ func automationPolicyShadows(i int, aps []*caddytls.AutomationPolicy) int {
 	return -1
 }
 
+// automationPolicyMergeShadows returns true if merging aps[j] into aps[i]
+// (where i < j) would change which policy handles a name. This happens
+// when a subject of a policy between i and j overlaps with a subject of
+// aps[j], in either direction.
+//
+// For example, say the policies are for "example.com" (i),
+// "foo.example.com" (i+1), and "*.example.com" (j). Merging j into i moves
+// "*.example.com" before the i+1 policy. Then the wildcard matches
+// "foo.example.com" first, and the i+1 policy is never used.
+//
+// The reverse case matters too. If the wildcard is in i+1 and the name is
+// in j, merging moves the name before the wildcard, and its policy changes.
+// A merge should not change the result, so it is skipped here as well.
+//
+// This uses certmagic.MatchWildcard, which the TLS app also uses to pick
+// a policy for a name.
+func automationPolicyMergeShadows(i, j int, aps []*caddytls.AutomationPolicy) bool {
+	for k := i + 1; k < j; k++ {
+		for _, kSubj := range aps[k].SubjectsRaw {
+			for _, jSubj := range aps[j].SubjectsRaw {
+				if subjectMatches(kSubj, jSubj) ||
+					subjectMatches(jSubj, kSubj) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // subjectQualifiesForPublicCert is like certmagic.SubjectQualifiesForPublicCert() except
 // that this allows domains with multiple wildcard levels like '*.*.example.com' to qualify
 // if the automation policy has OnDemand enabled (i.e. this function is more lenient).
@@ -1202,8 +1357,20 @@ func subjectQualifiesForPublicCert(ap *caddytls.AutomationPolicy, subj string) b
 		(strings.Count(subj, "*.") < 2 || ap.OnDemand)
 }
 
+// automationPoliciesHaveSameSettings returns true if a and b differ only by subjects.
+func automationPoliciesHaveSameSettings(a, b *caddytls.AutomationPolicy) bool {
+	return automationPoliciesHaveSameIssuers(a, b) &&
+		reflect.DeepEqual(a.ManagersRaw, b.ManagersRaw) &&
+		bytes.Equal(a.StorageRaw, b.StorageRaw) &&
+		a.MustStaple == b.MustStaple &&
+		a.KeyType == b.KeyType &&
+		a.OnDemand == b.OnDemand &&
+		a.ReusePrivateKeys == b.ReusePrivateKeys &&
+		a.RenewalWindowRatio == b.RenewalWindowRatio
+}
+
 func automationPoliciesHaveSameIssuers(a, b *caddytls.AutomationPolicy) bool {
-	if reflect.DeepEqual(a.IssuersRaw, b.IssuersRaw) {
+	if slices.EqualFunc(a.IssuersRaw, b.IssuersRaw, func(x, y json.RawMessage) bool { return bytes.Equal(x, y) }) {
 		return automationPoliciesHaveCompatibleImplicitIssuers(a, b)
 	}
 	return automationPolicyUsesDefaultInternalIssuer(a) && automationPolicyUsesDefaultInternalIssuer(b)

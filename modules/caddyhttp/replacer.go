@@ -38,8 +38,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
@@ -88,6 +88,9 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 						return cookie.Value, true
 					}
 				}
+				// known but absent: nil keeps CEL comparisons
+				// against null working, and still replaces as empty
+				return nil, true
 			}
 
 			// http.request.tls.*
@@ -114,13 +117,13 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				}
 				return req.Proto, true
 			case "http.request.host":
-				host, _, err := net.SplitHostPort(req.Host)
+				host, _, err := splitHostPort(req.Host)
 				if err != nil {
 					return req.Host, true // OK; there probably was no port
 				}
 				return host, true
 			case "http.request.port":
-				_, port, _ := net.SplitHostPort(req.Host)
+				_, port, _ := splitHostPort(req.Host)
 				if portNum, err := strconv.Atoi(port); err == nil {
 					return portNum, true
 				}
@@ -262,6 +265,13 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				or, _ := req.Context().Value(OriginalRequestCtxKey).(http.Request)
 				_, file := path.Split(or.URL.Path)
 				return file, true
+			case "http.request.orig_uri.path.file_escaped":
+				// split the escaped path rather than escaping the decoded
+				// file name, since an encoded slash (%2F) in the request
+				// is part of the last segment, not a separator
+				or, _ := req.Context().Value(OriginalRequestCtxKey).(http.Request)
+				_, file := path.Split(or.URL.EscapedPath())
+				return file, true
 			case "http.request.orig_uri.path.dir":
 				or, _ := req.Context().Value(OriginalRequestCtxKey).(http.Request)
 				dir, _ := path.Split(or.URL.Path)
@@ -315,7 +325,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				if err != nil || idx < 0 {
 					return "", false
 				}
-				reqHost, _, err := net.SplitHostPort(req.Host)
+				reqHost, _, err := splitHostPort(req.Host)
 				if err != nil {
 					reqHost = req.Host // OK; assume there was no port
 				}
@@ -471,10 +481,23 @@ func readRequestBodyForPlaceholder(req *http.Request) ([]byte, error) {
 }
 
 func getReqTLSReplacement(req *http.Request, key string) (any, bool) {
-	if req == nil || req.TLS == nil {
+	if req == nil {
 		return nil, false
 	}
+	state := req.TLS
+	if state == nil {
+		state = new(tls.ConnectionState)
+	}
+	value, known := getTLSReplacement(state, key)
+	if req.TLS == nil {
+		// Use the same field parser to recognise valid placeholders but
+		// do not substitute values from the empty state for a plain HTTP request.
+		return nil, known
+	}
+	return value, known
+}
 
+func getTLSReplacement(state *tls.ConnectionState, key string) (any, bool) {
 	if len(key) < len(reqTLSReplPrefix) {
 		return nil, false
 	}
@@ -482,8 +505,14 @@ func getReqTLSReplacement(req *http.Request, key string) (any, bool) {
 	field := strings.ToLower(key[len(reqTLSReplPrefix):])
 
 	if strings.HasPrefix(field, "client.") {
-		cert := getTLSPeerCert(req.TLS)
+		cert := getTLSPeerCert(state)
 		if cert == nil {
+			// these are computed, so an empty certificate would give them a value
+			switch field {
+			case "client.fingerprint", "client.serial", "client.certificate_pem":
+				return "", true
+			}
+
 			// Instead of returning (nil, false) here, we set it to a dummy
 			// value to fix #7530. This way, even if there is no client cert,
 			// evaluating placeholders with ReplaceKnown() will still remove
@@ -587,20 +616,26 @@ func getReqTLSReplacement(req *http.Request, key string) (any, bool) {
 
 	switch field {
 	case "version":
-		return caddytls.ProtocolName(req.TLS.Version), true
+		return caddytls.ProtocolName(state.Version), true
 	case "cipher_suite":
-		return tls.CipherSuiteName(req.TLS.CipherSuite), true
+		return tls.CipherSuiteName(state.CipherSuite), true
 	case "resumed":
-		return req.TLS.DidResume, true
+		return state.DidResume, true
 	case "proto":
-		return req.TLS.NegotiatedProtocol, true
+		return state.NegotiatedProtocol, true
 	case "proto_mutual":
 		// req.TLS.NegotiatedProtocolIsMutual is deprecated - it's always true.
 		return true, true
 	case "server_name":
-		return req.TLS.ServerName, true
+		return state.ServerName, true
 	case "ech":
-		return req.TLS.ECHAccepted, true
+		return state.ECHAccepted, true
+	case "curve":
+		// CurveID is 0 when no curve-based key exchange was recorded
+		if state.CurveID == 0 {
+			return "", true
+		}
+		return state.CurveID.String(), true
 	}
 	return nil, false
 }
@@ -638,9 +673,7 @@ type requestID struct {
 // Lazy generates UUID string or return cached value if present
 func (rid *requestID) String() string {
 	if rid.value == "" {
-		if id, err := uuid.NewRandom(); err == nil {
-			rid.value = id.String()
-		}
+		rid.value = uuid.New().String()
 	}
 	return rid.value
 }

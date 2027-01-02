@@ -28,13 +28,18 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/certmagic"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/webtransport-go"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
@@ -74,7 +79,8 @@ type Server struct {
 	// it mitigates slowloris-style attacks without penalizing large
 	// uploads from legitimately slow clients. Combine with ReadTimeout
 	// for a hard ceiling on top.
-	// Default is 1 minute.
+	// Default is 1 minute. A negative value disables it, for instance
+	// behind a proxy that already buffers request bodies.
 	ReadIdleTimeout caddy.Duration `json:"read_idle_timeout,omitempty"`
 
 	// ReadMinRate, if set, requires the client to sustain at least this
@@ -97,7 +103,8 @@ type Server struct {
 	// response, or pauses between writes (e.g. SSE), is unaffected as
 	// long as each individual write keeps making progress. Combine
 	// with WriteTimeout for a hard ceiling on top.
-	// Default is 1 minute.
+	// Default is 1 minute. A negative value disables it, for instance
+	// behind a proxy that already times out slow clients.
 	WriteIdleTimeout caddy.Duration `json:"write_idle_timeout,omitempty"`
 
 	// WriteMinRate is like ReadMinRate, but for writes to the client.
@@ -159,6 +166,24 @@ type Server struct {
 	//
 	// TODO: This is an EXPERIMENTAL feature. Subject to change or removal.
 	EnableFullDuplex bool `json:"enable_full_duplex,omitempty"`
+
+	// WebTransport, if non-nil, enables WebTransport (draft-ietf-webtrans-http3)
+	// on this server's HTTP/3 listener. When set, the HTTP/3 server
+	// advertises WebTransport in SETTINGS, enables HTTP/3 DATAGRAMs and
+	// QUIC stream-reset partial delivery, and dispatches each QUIC
+	// connection through webtransport.Server.ServeQUICConn so that
+	// handlers can upgrade Extended CONNECT requests with
+	// `:protocol=webtransport`. When nil, the HTTP/3 path is
+	// bit-for-bit identical to the pre-WebTransport behavior: clients
+	// that don't speak WebTransport see nothing new.
+	//
+	// The object is currently empty; it exists so future options can be
+	// added without renaming the config key. Specifying `{}` enables it.
+	//
+	// Requires HTTP/3.
+	//
+	// TODO: This is an EXPERIMENTAL feature. Subject to change or removal.
+	WebTransport *WebTransportConfig `json:"webtransport,omitempty"`
 
 	// A list of header field names containing underscores that should
 	// be preserved instead of being dropped. By default, Caddy drops
@@ -382,7 +407,30 @@ type Server struct {
 
 	server    *http.Server
 	h3server  *http3.Server
+	wtServer  *webtransport.Server
 	addresses []caddy.NetworkAddress
+
+	// wtSessions are upgraded WebTransport sessions. A finite grace
+	// period closes them when the deadline passes, without closing the
+	// shared HTTP/3 server. Eternal grace leaves them until the peer
+	// ends the session. wtConns counts ServeQUICConn accept loops.
+	// wtStopping is set before waiting on wtConns so Add cannot race
+	// with Wait.
+	//
+	// rawConns are the QUIC connections passed to ServeQUICConn. reqs
+	// counts in-flight HTTP/3 requests on that connection, including a
+	// WebTransport extended CONNECT that is still inside ServeHTTP.
+	// Shutdown closes connections with no in-flight requests so an idle
+	// keepalive cannot retain the old config for the QUIC idle timeout.
+	// h3Fallbacks are plain HTTP/3 servers used when a pooled listener
+	// cannot offer WebTransport. Shutdown must drain them itself;
+	// s.h3server does not track their connections.
+	wtServeMu   sync.Mutex
+	wtStopping  bool
+	wtConns     sync.WaitGroup
+	wtSessions  map[io.Closer]struct{}
+	rawConns    map[*quic.Conn]*rawQUICConn
+	h3Fallbacks []*http3.Server
 
 	trustedProxies IPRangeSource
 
@@ -542,6 +590,9 @@ func (s *Server) isHyphenatedVariant(key string) bool {
 
 var defaultProtocols = []string{"h1", "h2", "h3"}
 
+// errRejected marks a request whose method or host the server refused.
+var errRejected = errors.New("request rejected")
+
 var (
 	ServerHeader = "Caddy"
 	serverHeader = []string{ServerHeader}
@@ -551,11 +602,25 @@ var (
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	// If there are listener wrappers that process tls connections but don't return a *tls.Conn, this field will be nil.
-	if r.TLS == nil {
-		if tlsConnStateFunc, ok := r.Context().Value(tlsConnectionStateFuncCtxKey).(func() *tls.ConnectionState); ok {
-			r.TLS = tlsConnStateFunc()
-		}
+	// Opaque URIs have no routable path but can override the serialized target
+	// when forwarded. Reject them before either normal or error routes run.
+	if r.URL.Opaque != "" {
+		s.logger.Debug("rejecting opaque HTTP request target")
+		http.Error(w, "invalid request target", http.StatusBadRequest)
+		return
+	}
+
+	// An absolute-form target without a path means "/" (RFC 9110 section 4.2.3),
+	// and is forwarded as such, so match it as such. CONNECT targets have no path.
+	if r.URL.Path == "" && r.Method != http.MethodConnect {
+		r.URL.Path = "/"
+	}
+
+	// Count HTTP/3 requests on connections ServeQUICConn owns. http3.Server
+	// does not track those, so shutdown uses this to tell an idle keepalive
+	// from work that still has to drain.
+	if finish := s.trackRawHTTP3Request(r); finish != nil {
+		defer finish()
 	}
 
 	// enable full-duplex for HTTP/1, ensuring the entire
@@ -579,14 +644,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// being silently overwritten by the first read/write.
 	rc := http.NewResponseController(w)
 	var readHardDeadline, writeHardDeadline time.Time
-	if s.ReadTimeout > 0 {
+	// There is no body read to bound when net/http already supplied NoBody.
+	// Installing a synthetic deadline here can cancel a bodyless request
+	// after its handler explicitly clears the connection read deadline.
+	if s.ReadTimeout > 0 && r.Body != http.NoBody {
 		readHardDeadline = start.Add(time.Duration(s.ReadTimeout))
 	}
 	if s.WriteTimeout > 0 {
 		writeHardDeadline = start.Add(time.Duration(s.WriteTimeout))
 	}
+	var idleReader *IdleTimeoutReader
+	var idleWriter *IdleTimeoutWriter
 	if s.ReadIdleTimeout > 0 && r.Body != nil {
-		r.Body = &IdleTimeoutReader{
+		idleReader = &IdleTimeoutReader{
 			ReadCloser: r.Body,
 			Ctrl:       rc,
 			Deadline: IdleDeadline{
@@ -595,11 +665,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				MinRate:      s.ReadMinRate,
 				HardDeadline: readHardDeadline,
 			},
-			Logger: s.logger,
+			Logger:            s.logger,
+			DrainDeadline:     r.ProtoMajor == 1 && r.ContentLength != 0,
+			ClearBetweenReads: r.ProtoMajor == 2,
 		}
+		defer idleReader.HandlerDone()
+		r.Body = idleReader
+		w = idleReader.WrapResponseWriter(w)
 	}
 	if s.WriteIdleTimeout > 0 {
-		w = &IdleTimeoutWriter{
+		idleWriter = &IdleTimeoutWriter{
 			ResponseWriterWrapper: &ResponseWriterWrapper{ResponseWriter: w},
 			Ctrl:                  rc,
 			Deadline: IdleDeadline{
@@ -608,9 +683,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				MinRate:      s.WriteMinRate,
 				HardDeadline: writeHardDeadline,
 			},
-			MaxChunk: s.MaxWriteChunk,
-			Logger:   s.logger,
+			MaxChunk:           s.MaxWriteChunk,
+			Logger:             s.logger,
+			ClearBetweenWrites: r.ProtoMajor == 2,
 		}
+		defer idleWriter.HandlerDone()
+		w = idleWriter
 	}
 
 	// set the Server header
@@ -632,7 +710,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// prepare internals of the request for the handler pipeline
 	repl := caddy.NewReplacer()
-	r = PrepareRequest(r, repl, w, s)
+	r = prepareRequest(r, repl, w, s, idleTimeouts{reader: idleReader, writer: idleWriter})
 
 	// clone the request for logging purposes before it enters any handler chain;
 	// this is necessary to capture the original request in case it gets modified
@@ -729,7 +807,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = s.Errors.WithError(r, err)
 
 	var fields []zapcore.Field
-	if s.Errors != nil && len(s.Errors.Routes) > 0 {
+	// error routes may use the host, or rely on the root that normal routes set,
+	// so don't run them for a request that was rejected before routing
+	if s.Errors != nil && len(s.Errors.Routes) > 0 && !errors.Is(err, errRejected) {
 		// execute user-defined error handling route
 		if err2 := s.errorHandlerChain.ServeHTTP(w, r); err2 == nil {
 			// user's error route handled the error response successfully, so now just log the error
@@ -781,30 +861,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
-	// reject very long methods; probably a mistake or an attack
-	if len(r.Method) > 32 {
-		if s.shouldLogRequest(r) {
-			if c := s.accessLogger.Check(zapcore.DebugLevel, "rejecting request with long method"); c != nil {
-				c.Write(
-					zap.String("method_trunc", r.Method[:32]),
-					zap.String("remote_addr", r.RemoteAddr),
-				)
-			}
-		}
-		return HandlerError{StatusCode: http.StatusMethodNotAllowed}
-	}
-
-	// RFC 9112 section 3.2: "A server MUST respond with a 400 (Bad Request) status
-	// code to any HTTP/1.1 request message that lacks a Host header field and to any
-	// request message that contains more than one Host header field line or a Host
-	// header field with an invalid field value."
-	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
-		return HandlerError{
-			Err:        errors.New("rfc9112 forbids empty Host"),
-			StatusCode: http.StatusBadRequest,
-		}
-	}
-
 	// Drop headers whose names contain `_` or `.`: once FastCGI/CGI/FrankenPHP etc.
 	// rewrites `-` to `_` (and PHP additionally folds `.` to `_` when registering
 	// $_SERVER keys), an underscore or dot alias collides with the legitimate
@@ -882,6 +938,53 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	// Sanitize headers before validation so user-defined error routes receive
+	// the same protection as the primary handler chain.
+	if len(r.Method) > 32 {
+		if s.shouldLogRequest(r) {
+			if c := s.accessLogger.Check(zapcore.DebugLevel, "rejecting request with long method"); c != nil {
+				c.Write(
+					zap.String("method_trunc", r.Method[:32]),
+					zap.String("remote_addr", r.RemoteAddr),
+				)
+			}
+		}
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method too long", errRejected),
+			StatusCode: http.StatusMethodNotAllowed,
+		}
+	}
+
+	// Methods are case-sensitive, so matchers don't treat "post" as POST, but
+	// many apps do. No common method has lowercase letters, so refuse them.
+	if strings.ToUpper(r.Method) != r.Method {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method %q must be uppercase", errRejected, r.Method),
+			StatusCode: http.StatusBadRequest,
+		}
+	}
+
+	// RFC 9112 section 3.2 requires rejecting HTTP/1.1 requests without Host.
+	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: rfc9112 forbids empty Host", errRejected),
+			StatusCode: http.StatusBadRequest,
+		}
+	}
+
+	// The host may be used in a file path. HTTP/2 and HTTP/3 don't validate
+	// :authority, and Windows trims trailing dots, so "..." can act like "..".
+	host, _, err := splitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	if !httpguts.ValidHostHeader(r.Host) || (host != "" && strings.Trim(host, ".") == "") {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: invalid host", errRejected),
+			StatusCode: http.StatusBadRequest,
+		}
+	}
+
 	// execute the primary handler chain
 	return s.primaryHandlerChain.ServeHTTP(w, r)
 }
@@ -903,11 +1006,11 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 	// with servers that do not; if not enforced, client could
 	// bypass by sending benign SNI then restricted Host header
 	if s.StrictSNIHost != nil && *s.StrictSNIHost && r.TLS != nil {
-		hostname, _, err := net.SplitHostPort(r.Host)
+		hostname, _, err := splitHostPort(r.Host)
 		if err != nil {
 			hostname = r.Host // OK; probably lacked port
 		}
-		if !strings.EqualFold(r.TLS.ServerName, hostname) {
+		if !asciiEqualFold(r.TLS.ServerName, hostname) {
 			err := fmt.Errorf("strict host matching: TLS ServerName (%s) and HTTP Host (%s) values differ",
 				r.TLS.ServerName, hostname)
 			r.Close = true
@@ -915,6 +1018,32 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 		}
 	}
 	return next.ServeHTTP(w, r)
+}
+
+// asciiEqualFold reports whether s and t are equal, ASCII-case-insensitively.
+// The server name and the host are compared with it rather than with
+// strings.EqualFold, which folds Unicode: U+017F and U+212A are equal to 's'
+// and 'k' there, but caddytls matches connection policies on ASCII-lowercased
+// names and punycodes a server name that is not ASCII, so an SNI value holding
+// either rune selects a policy for a different name than it folds onto here.
+func asciiEqualFold(s, t string) bool {
+	if len(s) != len(t) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if asciiLower(s[i]) != asciiLower(t[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiLower returns the ASCII lowercase version of b.
+func asciiLower(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 // listenersUseAnyPortOtherThan returns true if there are any
@@ -1049,31 +1178,144 @@ func (s *Server) serveHTTP3(addr caddy.NetworkAddress, tlsCfg *tls.Config) error
 		return fmt.Errorf("starting HTTP/3 QUIC listener: %v", err)
 	}
 	addr.Network = h3net
-	h3ln, err := addr.ListenQUIC(s.ctx, 0, net.ListenConfig{}, tlsCfg, s.packetConnWrappers, s.Allow0RTT)
+	h3ln, err := addr.ListenQUIC(s.ctx, 0, net.ListenConfig{}, caddy.ListenQUICOptions{
+		TLSConfig:          tlsCfg,
+		PacketConnWrappers: s.packetConnWrappers,
+		Allow0RTT:          s.Allow0RTT,
+		EnableWebTransport: s.webTransportEnabled(),
+	})
 	if err != nil {
 		return fmt.Errorf("starting HTTP/3 QUIC listener: %v", err)
 	}
 
 	// create HTTP/3 server if not done already
 	if s.h3server == nil {
-		s.h3server = &http3.Server{
-			Handler:        s,
-			TLSConfig:      tlsCfg,
-			MaxHeaderBytes: s.MaxHeaderBytes,
-			// QUICConfig is deliberately unset: http3.Server only reads it when it
-			// creates its own listener (ListenAndServe/Serve). We bring our own
-			// listener and call ServeListener, so anything set here is ignored.
-			// The QUIC settings that actually apply are in NetworkAddress.ListenQUIC.
-			IdleTimeout: time.Duration(s.IdleTimeout),
+		s.h3server = s.buildHTTP3Server(tlsCfg)
+		if s.webTransportEnabled() {
+			s.wtServer = &webtransport.Server{H3: s.h3server}
 		}
 	}
 
 	s.quicListeners = append(s.quicListeners, h3ln)
 
-	//nolint:errcheck
-	go s.h3server.ServeListener(h3ln)
+	go s.serveH3AcceptLoop(h3ln)
 
 	return nil
+}
+
+// serveH3AcceptLoop accepts incoming QUIC connections from the HTTP/3
+// listener. When WebTransport is not enabled, the listener is handed
+// directly to http3.Server — the code path is identical to pre-WebTransport
+// Caddy. When enabled, each connection is dispatched through
+// webtransport.Server.ServeQUICConn, which demultiplexes WebTransport
+// streams from normal HTTP/3 streams (forwarding the latter to the
+// http3.Server request path at the cost of one varint peek per stream).
+//
+// If WebTransport is enabled but the underlying QUIC listener was created
+// without DATAGRAM support (e.g. a pooled listener reused after a reload that
+// turns on webtransport), fall back to plain HTTP/3 with a warning so
+// that H3 is not silently broken by webtransport.Server.ServeQUICConn rejecting
+// every connection.
+func (s *Server) serveH3AcceptLoop(h3ln http3.QUICListener) {
+	h3 := s.http3ServerForListener(h3ln)
+	if h3 != s.h3server || s.wtServer == nil {
+		_ = h3.ServeListener(h3ln)
+		return
+	}
+	for {
+		conn, err := h3ln.Accept(s.ctx)
+		if err != nil {
+			return
+		}
+		s.wtServeMu.Lock()
+		if s.wtStopping {
+			s.wtServeMu.Unlock()
+			_ = conn.CloseWithError(0, "")
+			continue
+		}
+		if s.rawConns == nil {
+			s.rawConns = make(map[*quic.Conn]*rawQUICConn)
+		}
+		s.rawConns[conn] = &rawQUICConn{}
+		s.wtConns.Add(1)
+		s.wtServeMu.Unlock()
+		go func(conn *quic.Conn) {
+			defer s.untrackRawConn(conn)
+			defer s.wtConns.Done()
+			err := s.wtServer.ServeQUICConn(conn)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if c := s.logger.Check(zapcore.ErrorLevel, "serving WebTransport QUIC connection"); c != nil {
+					c.Write(zap.Error(err))
+				}
+			}
+		}(conn)
+	}
+}
+
+// http3ServerForListener returns the HTTP/3 server that should serve h3ln.
+// When WebTransport is off, or when the listener was created without the
+// QUIC capabilities WT needs (pooled listener reused after a reload), this
+// is a plain HTTP/3 server that does not advertise WT in SETTINGS. The
+// latter case logs a warning: the config asked for WebTransport but this
+// socket cannot provide it.
+func (s *Server) http3ServerForListener(h3ln http3.QUICListener) *http3.Server {
+	if !s.webTransportEnabled() {
+		return s.h3server
+	}
+	if wtLn, ok := h3ln.(interface{ SupportsWebTransport() bool }); ok && !wtLn.SupportsWebTransport() {
+		if c := s.logger.Check(zapcore.WarnLevel, "WebTransport unavailable: QUIC listener was created without DATAGRAM support; restart Caddy to apply webtransport"); c != nil {
+			c.Write(zap.Stringer("address", h3ln.Addr()))
+		}
+		var tlsCfg *tls.Config
+		if s.h3server != nil {
+			tlsCfg = s.h3server.TLSConfig
+		}
+		plain := s.buildHTTP3ServerWithWebTransport(tlsCfg, false)
+		s.wtServeMu.Lock()
+		s.h3Fallbacks = append(s.h3Fallbacks, plain)
+		s.wtServeMu.Unlock()
+		return plain
+	}
+	return s.h3server
+}
+
+// buildHTTP3Server constructs the http3.Server used by this server for
+// HTTP/3. When WebTransport is enabled, the server is additionally
+// configured for WebTransport: WT enablement is advertised in SETTINGS,
+// DATAGRAMs are enabled, QUIC stream-reset partial delivery and explicit
+// stream-credit release are enabled, and a ConnContext hook stashes the
+// *quic.Conn in each request's context so handlers can call
+// webtransport.Server.Upgrade. When disabled, none of those modifications
+// are applied and the returned server is bit-for-bit identical to the
+// pre-WebTransport implementation.
+func (s *Server) buildHTTP3Server(tlsCfg *tls.Config) *http3.Server {
+	return s.buildHTTP3ServerWithWebTransport(tlsCfg, s.webTransportEnabled())
+}
+
+func (s *Server) buildHTTP3ServerWithWebTransport(tlsCfg *tls.Config, enableWT bool) *http3.Server {
+	qc := &quic.Config{
+		Versions:          []quic.Version{quic.Version1, quic.Version2},
+		InitialPacketSize: 1200,
+		Tracer:            qlog.DefaultConnectionTracer,
+	}
+	h3 := &http3.Server{
+		Handler:        s,
+		TLSConfig:      tlsCfg,
+		MaxHeaderBytes: s.MaxHeaderBytes,
+		QUICConfig:     qc,
+		IdleTimeout:    time.Duration(s.IdleTimeout),
+	}
+	if enableWT {
+		qc.EnableStreamResetPartialDelivery = true
+		qc.RequireStreamCreditRelease = true
+		// Stash the conn before ConfigureHTTP3Server wraps ConnContext, so
+		// ServeHTTP can attribute the request to this raw connection.
+		h3.ConnContext = func(ctx context.Context, c *quic.Conn) context.Context {
+			return context.WithValue(ctx, rawQUICConnCtxKey, c)
+		}
+		webtransport.ConfigureHTTP3Server(h3)
+	}
+	return h3
 }
 
 // configureServer applies/binds the registered callback functions to the server.
@@ -1182,9 +1424,17 @@ func (s *Server) shouldLogRequest(r *http.Request) bool {
 	}
 
 	// strip off the port if any, logger names are host only
-	hostWithoutPort, _, err := net.SplitHostPort(r.Host)
+	hostWithoutPort, _, err := splitHostPort(r.Host)
 	if err != nil {
 		hostWithoutPort = r.Host
+	}
+
+	// an exact match is more specific than any wildcard
+	if _, ok := s.Logs.LoggerNames[strings.ToLower(hostWithoutPort)]; ok {
+		return true
+	}
+	if slices.ContainsFunc(s.Logs.SkipHosts, func(h string) bool { return strings.EqualFold(h, hostWithoutPort) }) {
+		return false
 	}
 
 	for loggerName := range s.Logs.LoggerNames {
@@ -1247,6 +1497,11 @@ func (s *Server) logRequest(
 	logLevel := zapcore.InfoLevel
 	if status >= 500 {
 		logLevel = zapcore.ErrorLevel
+	}
+	if levelName, ok := GetVar(ctx, LogLevelVar).(string); ok {
+		if level, err := zapcore.ParseLevel(levelName); err == nil && level >= zapcore.DebugLevel && level <= zapcore.ErrorLevel {
+			logLevel = level
+		}
 	}
 
 	var fields []zapcore.Field
@@ -1361,11 +1616,263 @@ func (s *Server) Listeners() []net.Listener { return s.listeners }
 // Name returns the server's name.
 func (s *Server) Name() string { return s.name }
 
+// WebTransportConfig configures WebTransport on a server.
+// Currently empty; specifying the object enables the feature.
+// Reserved for future options.
+//
+// TODO: This is an EXPERIMENTAL feature. Subject to change or removal.
+type WebTransportConfig struct{}
+
+// webTransportEnabled reports whether this server has opted in to
+// WebTransport. Presence of the config object is the enablement signal.
+func (s *Server) webTransportEnabled() bool {
+	return s != nil && s.WebTransport != nil
+}
+
+// WebTransportServer returns the server's underlying WebTransport
+// serving state as an opaque value. Modules that import
+// github.com/quic-go/webtransport-go may type-assert it to
+// *webtransport.Server. Returns nil if WebTransport is not enabled
+// on this server (WebTransport is nil or HTTP/3 is not in use).
+//
+// This is exposed as any so caddyhttp's public API does not leak the
+// upstream webtransport-go type to packages that don't use it.
+//
+// EXPERIMENTAL: Subject to change or removal.
+func (s *Server) WebTransportServer() any {
+	if s.wtServer == nil {
+		return nil
+	}
+	return s.wtServer
+}
+
+// RegisterWebTransportSession tracks c so shutdown can close the session
+// without closing the shared HTTP/3 server. webtransport.Server.Close also
+// calls http3.Server.Close, which aborts ordinary HTTP/3 requests on the
+// same server and waits with no grace deadline. The returned function
+// removes c from the set and does not close it.
+//
+// EXPERIMENTAL: Subject to change or removal.
+func (s *Server) RegisterWebTransportSession(c io.Closer) (unregister func()) {
+	if s == nil || c == nil {
+		return func() {}
+	}
+	s.wtServeMu.Lock()
+	if s.wtSessions == nil {
+		s.wtSessions = make(map[io.Closer]struct{})
+	}
+	s.wtSessions[c] = struct{}{}
+	s.wtServeMu.Unlock()
+	return func() {
+		s.wtServeMu.Lock()
+		delete(s.wtSessions, c)
+		s.wtServeMu.Unlock()
+	}
+}
+
+// rawQUICConn is the shutdown state of one ServeQUICConn connection.
+type rawQUICConn struct {
+	reqs    int
+	closing bool
+}
+
+// rawQUICConnCtxKey is the request-context key for the *quic.Conn serving
+// a WebTransport-enabled HTTP/3 connection. The key is set from ConnContext
+// before webtransport.ConfigureHTTP3Server wraps it.
+type rawQUICConnCtxKeyType struct{}
+
+var rawQUICConnCtxKey = rawQUICConnCtxKeyType{}
+
+// trackRawHTTP3Request counts r against the raw QUIC connection that is
+// serving it. The returned function drops the count after the HTTP/3 stack
+// finishes the stream and, once shutdown has started, closes the connection
+// when nothing is left in flight. Closing from inside ServeHTTP would abort
+// the response: quic-go flushes and closes the stream only after the handler
+// returns. It returns nil when r is not served by a tracked ServeQUICConn
+// connection.
+func (s *Server) trackRawHTTP3Request(r *http.Request) func() {
+	if s == nil || !s.webTransportEnabled() || r == nil {
+		return nil
+	}
+	c, ok := r.Context().Value(rawQUICConnCtxKey).(*quic.Conn)
+	if !ok || c == nil {
+		return nil
+	}
+	s.wtServeMu.Lock()
+	st := s.rawConns[c]
+	if st == nil || st.closing {
+		s.wtServeMu.Unlock()
+		return nil
+	}
+	st.reqs++
+	s.wtServeMu.Unlock()
+	// The request context is cancelled when the HTTP/3 stream's context
+	// ends. That happens after this handler returns, so wait in the
+	// background. Waiting here would deadlock the stream close.
+	ctx := r.Context()
+	return func() { go s.finishRawHTTP3Request(c, ctx) }
+}
+
+// finishRawHTTP3Request drops one in-flight request once ctx ends. When
+// shutdown is in progress and this was the last request, the connection is
+// closed after a short delay so an idle keepalive cannot pin eternal grace.
+// Closing immediately aborts a response the client has not read: quic-go
+// turns a CONNECTION_CLOSE into a stream read error even if the bytes were
+// already buffered.
+func (s *Server) finishRawHTTP3Request(c *quic.Conn, ctx context.Context) {
+	if ctx != nil {
+		<-ctx.Done()
+	}
+	s.wtServeMu.Lock()
+	st := s.rawConns[c]
+	if st == nil {
+		s.wtServeMu.Unlock()
+		return
+	}
+	if st.reqs > 0 {
+		st.reqs--
+	}
+	closeNow := s.wtStopping && st.reqs == 0 && !st.closing
+	if closeNow {
+		st.closing = true
+	}
+	s.wtServeMu.Unlock()
+	if !closeNow {
+		return
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-c.Context().Done():
+	case <-timer.C:
+		_ = c.CloseWithError(0, "")
+	}
+}
+
+// closeIdleRawConns closes tracked connections that have no in-flight
+// HTTP/3 request. An idle keepalive would otherwise keep ServeQUICConn
+// running for the QUIC idle timeout, and eternal grace would wait that
+// whole time.
+func (s *Server) closeIdleRawConns() {
+	if s == nil {
+		return
+	}
+	s.wtServeMu.Lock()
+	var idle []*quic.Conn
+	for c, st := range s.rawConns {
+		if st.reqs == 0 && !st.closing {
+			st.closing = true
+			idle = append(idle, c)
+		}
+	}
+	s.wtServeMu.Unlock()
+	for _, c := range idle {
+		_ = c.CloseWithError(0, "")
+	}
+}
+
+func (s *Server) untrackRawConn(c *quic.Conn) {
+	s.wtServeMu.Lock()
+	delete(s.rawConns, c)
+	s.wtServeMu.Unlock()
+}
+
+// shutdownFallbackHTTP3 drains plain HTTP/3 servers created for listeners
+// that cannot offer WebTransport. Each uses ServeListener, so its own
+// Shutdown applies the grace period. The shared h3server does not see
+// those connections.
+func (s *Server) shutdownFallbackHTTP3(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.wtServeMu.Lock()
+	fallbacks := s.h3Fallbacks
+	s.h3Fallbacks = nil
+	s.wtServeMu.Unlock()
+	var errs []error
+	for _, fb := range fallbacks {
+		if fb == nil {
+			continue
+		}
+		if err := fb.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// closeWebTransportSessions closes sessions registered with
+// RegisterWebTransportSession. It does not close QUIC connections or the
+// HTTP/3 server.
+func (s *Server) closeWebTransportSessions() {
+	if s == nil {
+		return
+	}
+	s.wtServeMu.Lock()
+	closers := make([]io.Closer, 0, len(s.wtSessions))
+	for c := range s.wtSessions {
+		closers = append(closers, c)
+	}
+	s.wtSessions = nil
+	s.wtServeMu.Unlock()
+	for _, c := range closers {
+		_ = c.Close()
+	}
+}
+
+// waitWebTransportConns waits until ServeQUICConn loops finish, or until
+// ctx ends. Those connections are not tracked by http3.Server.Shutdown
+// because webtransport.Server serves them through NewRawServerConn.
+//
+// When ctx ends first, registered sessions are closed while the packet
+// conns are still open so the close capsule can reach the peer. The
+// loops then get a short window to exit before the caller drops the
+// sockets. A nil ctx.Done (eternal grace) waits until the peer leaves
+// and does not force-close.
+func (s *Server) waitWebTransportConns(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.wtServeMu.Lock()
+	s.wtStopping = true
+	s.wtServeMu.Unlock()
+	s.closeIdleRawConns()
+
+	done := make(chan struct{})
+	go func() {
+		s.wtConns.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
+	}
+
+	s.closeWebTransportSessions()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+	}
+}
+
 // PrepareRequest fills the request r for use in a Caddy HTTP handler chain. w and s can
 // be nil, but the handlers will lose response placeholders and access to the server.
 func PrepareRequest(r *http.Request, repl *caddy.Replacer, w http.ResponseWriter, s *Server) *http.Request {
+	return prepareRequest(r, repl, w, s, idleTimeouts{})
+}
+
+// prepareRequest is PrepareRequest, also making the wrappers applying
+// the server's idle timeouts, if any, available to handlers.
+func prepareRequest(r *http.Request, repl *caddy.Replacer, w http.ResponseWriter, s *Server, idle idleTimeouts) *http.Request {
 	// set up the context for the request
 	ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, repl)
+	if w != nil {
+		ctx = context.WithValue(ctx, responseWriterBoundaryCtxKey, w)
+	}
+	if idle.reader != nil || idle.writer != nil {
+		ctx = context.WithValue(ctx, idleTimeoutsCtxKey, idle)
+	}
 	ctx = context.WithValue(ctx, ServerCtxKey, s)
 
 	trusted, clientIP := determineTrustedProxy(r, s)
@@ -1444,6 +1951,7 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
+	ipAddr = ipAddr.Unmap()
 
 	// Check if the client is a trusted proxy
 	if s.trustedProxies == nil {
@@ -1491,25 +1999,30 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 
 	// Get first valid left-most IP address
 	for part := range allValues {
-		// Some proxies may retain the port number, so split if possible
-		host, _, err := net.SplitHostPort(part)
-		if err != nil {
-			host = part
-		}
-
-		// Remove any zone identifier from the IP address
-		host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-		// Parse the IP address
-		ipAddr, err := netip.ParseAddr(host)
+		ipAddr, err := parseClientIPHeaderPart(part)
 		if err != nil {
 			continue
 		}
-		return ipAddr.String()
+		return ipAddr.Unmap().String()
 	}
 
 	// We didn't find a valid IP
 	return clientIP
+}
+
+// parseClientIPHeaderPart parses one entry of a comma-separated client IP
+// header, like "1.2.3.4" or " [2001:db8::1]:443", ignoring any spaces, brackets,
+// port and zone. Callers skip entries that don't parse and may then use an
+// earlier one, which the client can forge, so this accepts every form that a
+// trusted proxy is likely to write.
+func parseClientIPHeaderPart(part string) (netip.Addr, error) {
+	part = strings.TrimSpace(part)
+	host, _, err := net.SplitHostPort(part)
+	if err != nil {
+		host = strings.Trim(part, "[]") // no port
+	}
+	host, _, _ = strings.Cut(strings.TrimSpace(host), "%") // strip zone
+	return netip.ParseAddr(host)
 }
 
 // strictUntrustedClientIp iterates through the list of client IP headers,
@@ -1521,20 +2034,11 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 		parts := strings.Split(strings.Join(r.Header.Values(headerName), ","), ",")
 
 		for _, part := range slices.Backward(parts) {
-			// Some proxies may retain the port number, so split if possible
-			host, _, err := net.SplitHostPort(part)
-			if err != nil {
-				host = part
-			}
-
-			// Remove any zone identifier from the IP address
-			host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-			// Parse the IP address
-			ipAddr, err := netip.ParseAddr(host)
+			ipAddr, err := parseClientIPHeaderPart(part)
 			if err != nil {
 				continue
 			}
+			ipAddr = ipAddr.Unmap()
 			if !isTrustedClientIP(ipAddr, trusted) {
 				return ipAddr.String()
 			}
@@ -1588,9 +2092,6 @@ const (
 	// To refer to the underlying connection, implement a middleware plugin
 	// that RegisterConnContext during provisioning.
 	ConnCtxKey caddy.CtxKey = "conn"
-
-	// used to get the tls connection state in the context, if available
-	tlsConnectionStateFuncCtxKey caddy.CtxKey = "tls_connection_state_func"
 
 	// For tracking whether the client is a trusted proxy
 	TrustedProxyVarKey string = "trusted_proxy"

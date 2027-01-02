@@ -60,7 +60,7 @@ func TestHostsFromKeys(t *testing.T) {
 				{Original: "example.com:2015", Host: "example.com", Port: "2015"},
 			},
 			[]string{"example.com"},
-			[]string{"example.com:2015"},
+			[]string{"example.com"},
 		},
 		{
 			[]Address{
@@ -81,7 +81,7 @@ func TestHostsFromKeys(t *testing.T) {
 				{Original: "https://example.com:2015/foo", Scheme: "https", Host: "example.com", Port: "2015", Path: "/foo"},
 			},
 			[]string{"example.com"},
-			[]string{"example.com:2015"},
+			[]string{"example.com"},
 		},
 	} {
 		sb := serverBlock{parsedKeys: tc.keys}
@@ -111,6 +111,36 @@ func init() {
 		return caddyhttp.StaticError{StatusCode: "500"}, nil
 	})
 	RegisterDirectiveOrder("test_ordered_plugin", Before, "respond")
+
+	RegisterHandlerDirective("test_named_route", func(h Helper) (caddyhttp.MiddlewareHandler, error) {
+		h.Next()
+		body := "site"
+		if h.IsNamedRoute() {
+			body = "named"
+		}
+		return caddyhttp.StaticResponse{Body: body}, nil
+	})
+	RegisterDirectiveOrder("test_named_route", Before, "respond")
+}
+
+func TestHelperIsNamedRoute(t *testing.T) {
+	adapted := adaptCaddyfile(t, `&(shared) {
+	handle /nested {
+		test_named_route
+	}
+}
+
+:8080 {
+	test_named_route
+	invoke shared
+}
+`)
+
+	for _, body := range []string{`"body":"named"`, `"body":"site"`} {
+		if !strings.Contains(adapted, body) {
+			t.Errorf("expected %s in the adapted config: %s", body, adapted)
+		}
+	}
 }
 
 // caddyfiles shared by the directive order tests below. the handle block in
@@ -327,5 +357,26 @@ func TestRegisterDirectiveOrderWithOrderOption(t *testing.T) {
 	// and the override is gone again
 	if out := adaptCaddyfile(t, site); !handlerComesFirst(out, "error", "static_response") {
 		t.Errorf("the order option leaked past its own adaptation, got: %s", out)
+	}
+}
+
+func TestNamedMatcherScope(t *testing.T) {
+	for i, tc := range []struct {
+		input   string
+		wantErr bool
+	}{
+		// blocks can use the matchers of their parents
+		{input: "handle {\n handle {\n respond @outer ok\n }\n }"},
+		{input: "handle {\n @inner path /b\n respond @outer ok\n respond @inner ok\n }"},
+		// but not the ones defined in their child or sibling blocks
+		{input: "handle {\n @inner path /b\n }\n respond @inner ok", wantErr: true},
+		{input: "handle /x {\n @inner path /b\n }\n handle {\n respond @inner ok\n }", wantErr: true},
+	} {
+		input := ":8080 {\n @outer path /a\n " + tc.input + "\n}"
+		adapter := caddyfile.Adapter{ServerType: ServerType{}}
+		_, _, err := adapter.Adapt([]byte(input), nil)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("Test %d: wantErr=%v, got error: %v", i, tc.wantErr, err)
+		}
 	}
 }

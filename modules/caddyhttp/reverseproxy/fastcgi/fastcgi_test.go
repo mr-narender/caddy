@@ -1,10 +1,14 @@
 package fastcgi
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -147,7 +151,7 @@ func TestSplitPos(t *testing.T) {
 		},
 		{
 			name:      "unicode in filename with multiple php occurrences",
-			path:      "/ȺȺȺȺshell.php.txt.php",
+			path:      "/ȺȺȺȺshell.php/txt.php",
 			splitPath: []string{".php"},
 			wantPos:   18, // should match first .php, not be confused by byte offset shift
 		},
@@ -194,7 +198,25 @@ func TestSplitPos(t *testing.T) {
 			name:      "extension in middle of filename",
 			path:      "/test.php.bak",
 			splitPath: []string{".php"},
-			wantPos:   9,
+			wantPos:   -1,
+		},
+		{
+			name:      "extension in middle of filename before a later script",
+			path:      "/admin.php.php",
+			splitPath: []string{".php"},
+			wantPos:   14,
+		},
+		{
+			name:      "extension in middle of a directory name",
+			path:      "/admin.phpx/y.php",
+			splitPath: []string{".php"},
+			wantPos:   17,
+		},
+		{
+			name:      "extension in middle of a directory name with path info",
+			path:      "/a.phpx/b.php/info",
+			splitPath: []string{".php"},
+			wantPos:   13,
 		},
 		// Regression tests adapted from FrankenPHP advisories
 		// GHSA-3g8v-8r37-cgjm and GHSA-v4h7-cj44-8fc8: search.IgnoreCase
@@ -289,7 +311,7 @@ func TestSplitPos(t *testing.T) {
 // incorrect SCRIPT_NAME/PATH_INFO splitting
 func TestSplitPosUnicodeSecurityRegression(t *testing.T) {
 	// U+023A: Ⱥ (UTF-8: C8 BA). Lowercase is ⱥ (UTF-8: E2 B1 A5), longer in bytes.
-	path := "/ȺȺȺȺshell.php.txt.php"
+	path := "/ȺȺȺȺshell.php/txt.php"
 	split := []string{".php"}
 
 	pos := Transport{SplitPath: split}.splitPos(path)
@@ -305,7 +327,7 @@ func TestSplitPosUnicodeSecurityRegression(t *testing.T) {
 		pathInfo := path[pos:]
 
 		assert.Equal(t, "/ȺȺȺȺshell.php", scriptName, "script name should be the path up to first .php")
-		assert.Equal(t, ".txt.php", pathInfo, "path info should be the remainder after first .php")
+		assert.Equal(t, "/txt.php", pathInfo, "path info should be the remainder after first .php")
 	}
 }
 
@@ -484,4 +506,248 @@ func TestBuildEnvDropsProxyHeader(t *testing.T) {
 
 		assert.Equal(t, "http://trusted.example:3128", env["HTTP_PROXY"])
 	})
+}
+
+func TestRoundTripLongHeaders(t *testing.T) {
+	addr := fcgiBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for name, values := range r.Header {
+			if strings.HasPrefix(name, "Long") {
+				w.Header().Set("Got", fmt.Sprintf("%d %d", len(name), len(values[0])))
+			}
+		}
+	}))
+	const maxName = maxWrite - 8 - len("HTTP_")
+
+	for _, tc := range []struct {
+		name, value int // lengths
+		expected    string
+	}{
+		{name: 10, value: maxWrite, expected: fmt.Sprintf("10 %d", maxName-10)}, // truncated
+		{name: maxName, value: 1, expected: fmt.Sprintf("%d 0", maxName)},
+		{name: maxName + 1, value: 1},
+		{name: maxWrite + 1, value: 1},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+		req.Header.Set("Long"+strings.Repeat("a", tc.name-4), strings.Repeat("v", tc.value))
+		res, err := fcgiRoundTrip(t, addr, req)
+		if tc.expected == "" {
+			if herr, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || herr.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+				t.Errorf("%d-byte name: expected status 431, got error %v", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%d-byte name: %v", tc.name, err)
+		}
+		if actual := res.Header.Get("Got"); actual != tc.expected {
+			t.Errorf("%d-byte name: expected lengths %s, got %s", tc.name, tc.expected, actual)
+		}
+	}
+
+	// nothing may be written if one of the names is too long
+	pairs := map[string]string{strings.Repeat("a", maxWrite): ""}
+	for i := range 20 {
+		pairs[fmt.Sprint(i)] = ""
+	}
+	w := &streamWriter{buf: new(bytes.Buffer)}
+	if err := w.writePairs(pairs); err == nil || w.buf.Len() != 0 {
+		t.Errorf("expected an error and an empty buffer, got error %v and %d bytes", err, w.buf.Len())
+	}
+}
+
+// Over HTTP/2, net/http keeps a "host" field sent next to :authority in
+// r.Header; it must not replace HTTP_HOST, which comes from the routed r.Host.
+func TestBuildEnvIgnoresHostHeaderField(t *testing.T) {
+	t.Parallel()
+
+	for _, casing := range []string{"Host", "host"} {
+		t.Run("casing "+casing, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+			r.Header = http.Header{casing: []string{"admin.example.com"}}
+			ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+			ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+			ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *r)
+
+			env, err := Transport{}.buildEnv(r.WithContext(ctx))
+			require.NoError(t, err)
+
+			assert.Equal(t, "example.com", env["HTTP_HOST"])
+			assert.Equal(t, "example.com", env["SERVER_NAME"])
+		})
+	}
+}
+
+// A client header must not override an HTTP_* variable set with the env subdirective.
+func TestBuildEnvConfiguredVarsOverrideHeaders(t *testing.T) {
+	t.Parallel()
+
+	r := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+	r.Header.Set("X-Forwarded-Proto", "http")
+	r.Header.Set("X-Auth-User", "admin")
+	repl := caddy.NewReplacer()
+	repl.Set("http.auth.user.id", "alice")
+	ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, repl)
+	ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+	ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *r)
+
+	tr := Transport{EnvVars: map[string]string{
+		"HTTP_X_FORWARDED_PROTO": "https",
+		"HTTP_X_AUTH_USER":       "{http.auth.user.id}",
+	}}
+	env, err := tr.buildEnv(r.WithContext(ctx))
+	require.NoError(t, err)
+
+	assert.Equal(t, "https", env["HTTP_X_FORWARDED_PROTO"])
+	assert.Equal(t, "alice", env["HTTP_X_AUTH_USER"])
+}
+
+// A request path containing dot segments must not let the client select a
+// different script than the one every path matcher in the chain evaluated.
+// Matchers judge the cleaned path (see caddyhttp.MatchPath), so the transport
+// must derive SCRIPT_NAME/SCRIPT_FILENAME/PATH_INFO from the cleaned path too.
+// Before this was fixed, /admin.php/../../other.php was matched as /other.php
+// but executed <root>/admin.php.
+func TestBuildEnvDotSegmentsCannotSelectAnotherScript(t *testing.T) {
+	t.Parallel()
+
+	newRequest := func(target string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+		ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+		ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *r)
+		return r.WithContext(ctx)
+	}
+
+	for _, tc := range []struct {
+		name               string
+		target             string
+		expectedScriptName string
+		expectedPathInfo   string
+	}{
+		{
+			name:               "literal dot segments",
+			target:             "/admin.php/../../other.php",
+			expectedScriptName: "/other.php",
+			expectedPathInfo:   "",
+		},
+		{
+			name:               "single dot segment",
+			target:             "/admin.php/../other.php",
+			expectedScriptName: "/other.php",
+			expectedPathInfo:   "",
+		},
+		{
+			name:               "dot segments before legitimate path info",
+			target:             "/admin.php/../other.php/extra/path",
+			expectedScriptName: "/other.php",
+			expectedPathInfo:   "/extra/path",
+		},
+		{
+			name:               "no dot segments is unaffected",
+			target:             "/other.php/extra/path",
+			expectedScriptName: "/other.php",
+			expectedPathInfo:   "/extra/path",
+		},
+		{
+			// path.Clean("") is ".", which must not become the script name;
+			// an absolute-form request-target can leave URL.Path empty.
+			name:               "empty path stays empty",
+			target:             "http://example.com",
+			expectedScriptName: "",
+			expectedPathInfo:   "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tr := Transport{Root: root, SplitPath: []string{".php"}}
+			env, err := tr.buildEnv(newRequest(tc.target))
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expectedScriptName, env["SCRIPT_NAME"],
+				"SCRIPT_NAME must come from the cleaned path")
+			assert.Equal(t, tc.expectedPathInfo, env["PATH_INFO"],
+				"PATH_INFO must come from the cleaned path")
+			if tc.expectedScriptName != "" {
+				assert.Equal(t, filepath.Join(root, filepath.FromSlash(tc.expectedScriptName)), env["SCRIPT_FILENAME"],
+					"SCRIPT_FILENAME must name the script the matchers evaluated")
+			}
+			assert.NotContains(t, env["SCRIPT_FILENAME"], "admin.php",
+				"a pre-clean path component must never become the executed script")
+		})
+	}
+}
+
+// Path matchers whose pattern contains "%" clean the escaped path, so
+// "/public/tool.php%2f..%2f..%2fadmin%2ftool.php" matches "path /public/%*"
+// while the decoded path selects admin/tool.php.
+func TestBuildEnvEscapedPathCannotSelectAnotherScript(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		target             string
+		wantErr            bool
+		expectedScriptName string
+	}{
+		{target: "/public/tool.php%2f..%2f..%2fadmin%2ftool.php", wantErr: true},
+		{target: "/admin.php/..%2f..%2fother.php", wantErr: true},
+		{target: "/admin.php/%2e%2e/other.php", wantErr: true},
+		{target: "/dir%2fscript.php/a", expectedScriptName: "/dir/script.php"},
+		{target: "/index.php/a%2f..%2fb", expectedScriptName: "/index.php"},
+		{target: "/index.php/a%2Fb", expectedScriptName: "/index.php"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+			ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+			ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *r)
+
+			tr := Transport{Root: t.TempDir(), SplitPath: []string{".php"}}
+			env, err := tr.buildEnv(r.WithContext(ctx))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				assert.Equal(t, tc.expectedScriptName, env["SCRIPT_NAME"])
+				return
+			}
+
+			var herr caddyhttp.HandlerError
+			require.ErrorAs(t, err, &herr)
+			assert.Equal(t, http.StatusBadRequest, herr.StatusCode)
+		})
+	}
+}
+
+func TestBuildEnvRootPlaceholderDotSegments(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(t.TempDir(), "tenants")
+	for tenant, want := range map[string]string{
+		"a":          filepath.Join(root, "a"),
+		"a/b":        filepath.Join(root, "a", "b"),
+		"..":         "",
+		"../private": "",
+		"a/../..":    "",
+		".":          root,
+	} {
+		t.Run(tenant, func(t *testing.T) {
+			t.Parallel()
+
+			r := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+			r.Header.Set("X-Tenant", tenant)
+			r = r.WithContext(context.WithValue(r.Context(), caddyhttp.VarsCtxKey, map[string]any{}))
+			caddyhttp.NewTestReplacer(r)
+			r = r.WithContext(context.WithValue(r.Context(), caddyhttp.OriginalRequestCtxKey, *r))
+
+			tr := Transport{Root: root + "/{http.request.header.X-Tenant}", SplitPath: []string{".php"}}
+			env, err := tr.buildEnv(r)
+			if want == "" {
+				var herr caddyhttp.HandlerError
+				require.ErrorAs(t, err, &herr)
+				assert.Equal(t, http.StatusBadRequest, herr.StatusCode)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, want, env["DOCUMENT_ROOT"])
+			assert.Equal(t, filepath.Join(want, "index.php"), env["SCRIPT_FILENAME"])
+		})
+	}
 }

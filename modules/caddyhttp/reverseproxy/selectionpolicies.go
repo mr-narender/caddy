@@ -142,43 +142,31 @@ func (r *WeightedRoundRobinSelection) Validate() error {
 
 // Select returns an available host, if any.
 func (r *WeightedRoundRobinSelection) Select(pool UpstreamPool, _ *http.Request, _ http.ResponseWriter) *Upstream {
-	if len(pool) == 0 {
-		return nil
+	type weightedUpstream struct {
+		upstream *Upstream
+		weight   int
 	}
-	if len(r.Weights) < 2 {
-		return pool[0]
-	}
-	var index, totalWeight int
-	var weights []int
-
-	for _, w := range r.Weights {
-		if w > 0 {
-			weights = append(weights, w)
-		}
-	}
-	currentWeight := int(r.index.Add(1)) % r.totalWeight
-	for i, weight := range weights {
-		totalWeight += weight
-		if currentWeight < totalWeight {
-			index = i
-			break
-		}
-	}
-
-	upstreams := make([]*Upstream, 0, len(weights))
+	upstreams := make([]weightedUpstream, 0, len(pool))
+	var totalWeight int
 	for i, upstream := range pool {
-		if !upstream.Available() || r.Weights[i] == 0 {
+		if i >= len(r.Weights) || r.Weights[i] <= 0 || !upstream.Available() {
 			continue
 		}
-		upstreams = append(upstreams, upstream)
-		if len(upstreams) == cap(upstreams) {
-			break
-		}
+		upstreams = append(upstreams, weightedUpstream{upstream, r.Weights[i]})
+		totalWeight += r.Weights[i]
 	}
-	if len(upstreams) == 0 {
+	if totalWeight == 0 {
 		return nil
 	}
-	return upstreams[index%len(upstreams)]
+
+	currentWeight := uint64(r.index.Add(1)) % uint64(totalWeight)
+	for _, upstream := range upstreams {
+		if currentWeight < uint64(upstream.weight) {
+			return upstream.upstream
+		}
+		currentWeight -= uint64(upstream.weight)
+	}
+	return nil
 }
 
 // RandomChoiceSelection is a policy that selects
@@ -510,7 +498,7 @@ func (s *QueryHashSelection) Provision(ctx caddy.Context) error {
 }
 
 // Select returns an available host, if any.
-func (s QueryHashSelection) Select(pool UpstreamPool, req *http.Request, _ http.ResponseWriter) *Upstream {
+func (s QueryHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
 	// Since the query may have multiple values for the same key,
 	// we'll join them to avoid a problem where the user can control
 	// the upstream that the request goes to by sending multiple values
@@ -520,7 +508,7 @@ func (s QueryHashSelection) Select(pool UpstreamPool, req *http.Request, _ http.
 	// different request, because the order of the values is significant.
 	vals := strings.Join(req.URL.Query()[s.Key], ",")
 	if vals == "" {
-		return s.fallback.Select(pool, req, nil)
+		return s.fallback.Select(pool, req, w)
 	}
 	return hostByHashing(pool, vals)
 }
@@ -591,16 +579,16 @@ func (s *HeaderHashSelection) Provision(ctx caddy.Context) error {
 }
 
 // Select returns an available host, if any.
-func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, _ http.ResponseWriter) *Upstream {
+func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
 	// The Host header should be obtained from the req.Host field
 	// since net/http removes it from the header map.
-	if s.Field == "Host" && req.Host != "" {
+	if strings.EqualFold(s.Field, "Host") && req.Host != "" {
 		return hostByHashing(pool, req.Host)
 	}
 
 	val := req.Header.Get(s.Field)
 	if val == "" {
-		return s.fallback.Select(pool, req, nil)
+		return s.fallback.Select(pool, req, w)
 	}
 	return hostByHashing(pool, val)
 }
@@ -776,8 +764,9 @@ func (s *CookieHashSelection) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			if err != nil {
 				return d.Errf("invalid duration: %s", d.Val())
 			}
-			if maxAge <= 0 {
-				return d.Errf("invalid duration: %s, max_age should be non-zero and positive", d.Val())
+			if maxAge < time.Second {
+				// it's sent in seconds, so 0 would make it a session cookie
+				return d.Errf("invalid duration: %s, max_age must be at least 1s", d.Val())
 			}
 			if d.NextArg() {
 				return d.ArgErr()
@@ -840,10 +829,10 @@ func leastRequests(upstreams []*Upstream) *Upstream {
 		if reqs == 0 {
 			return upstream
 		}
-		// If bestReqs was just initialized to -1
-		// we need to append upstream also
-		if reqs <= bestReqs || bestReqs == -1 {
+		if reqs < bestReqs || bestReqs == -1 {
 			bestReqs = reqs
+			best = []*Upstream{upstream}
+		} else if reqs == bestReqs {
 			best = append(best, upstream)
 		}
 	}
@@ -865,11 +854,12 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 	// and https://en.wikipedia.org/wiki/Rendezvous_hashing.
 	var highestHash uint64
 	var upstream *Upstream
+	digest := xxhash.New()
 	for _, up := range pool {
 		if !up.Available() {
 			continue
 		}
-		h := hash(up.String() + s) // important to hash key and server together
+		h := hash(digest, up.String(), s) // important to hash key and server together
 		if h > highestHash {
 			highestHash = h
 			upstream = up
@@ -878,11 +868,14 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 	return upstream
 }
 
-// hash calculates a fast hash based on s.
-func hash(s string) uint64 {
-	h := xxhash.New()
-	_, _ = h.Write([]byte(s))
-	return h.Sum64()
+// hash calculates a fast hash of s1 and s2 as if they were
+// one string, without allocating memory to join them.
+// It resets d first, so d can be reused.
+func hash(d *xxhash.Digest, s1, s2 string) uint64 {
+	d.Reset()
+	_, _ = d.WriteString(s1)
+	_, _ = d.WriteString(s2)
+	return d.Sum64()
 }
 
 func loadFallbackPolicy(d *caddyfile.Dispenser) (json.RawMessage, error) {
@@ -919,7 +912,9 @@ var (
 
 	_ caddy.Provisioner = (*RandomChoiceSelection)(nil)
 	_ caddy.Provisioner = (*WeightedRoundRobinSelection)(nil)
+	_ caddy.Provisioner = (*CookieHashSelection)(nil)
 
 	_ caddyfile.Unmarshaler = (*RandomChoiceSelection)(nil)
 	_ caddyfile.Unmarshaler = (*WeightedRoundRobinSelection)(nil)
+	_ caddyfile.Unmarshaler = (*CookieHashSelection)(nil)
 )

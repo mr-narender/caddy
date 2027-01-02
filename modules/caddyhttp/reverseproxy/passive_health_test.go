@@ -16,11 +16,64 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
+
+type recordCB struct {
+	status int
+	lat    time.Duration
+	n      int
+}
+
+func (c *recordCB) OK() bool { return true }
+
+func (c *recordCB) RecordMetric(statusCode int, latency time.Duration) {
+	c.status = statusCode
+	c.lat = latency
+	c.n++
+}
+
+func TestRecordUpstreamRoundTrip(t *testing.T) {
+	h, cancel := newPassiveHandler(t, 1, time.Minute)
+	defer cancel()
+	h.HealthChecks.Passive.UnhealthyLatency = caddy.Duration(time.Millisecond)
+	u, cleanup := provisionedStaticUpstream(t, h, "127.0.0.1:9")
+	defer cleanup()
+	cb := &recordCB{}
+	u.cb = cb
+
+	repl := caddy.NewReplacer()
+	lat := 5 * time.Millisecond
+	h.recordUpstreamRoundTrip(DialInfo{Upstream: u}, repl, 200, lat)
+
+	if cb.n != 1 || cb.status != 200 {
+		t.Errorf("circuit breaker RecordMetric calls=%d status=%d, want 1 / 200", cb.n, cb.status)
+	}
+	if cb.lat != lat {
+		t.Errorf("circuit breaker latency = %v, want %v", cb.lat, lat)
+	}
+	if got := u.Host.Fails(); got != 1 {
+		t.Errorf("passive fails = %d, want 1 (unhealthy latency)", got)
+	}
+	got, _ := repl.Get("http.reverse_proxy.upstream.latency")
+	if got != lat {
+		t.Errorf("latency placeholder = %v, want %v", got, lat)
+	}
+}
 
 // newPassiveHandler builds a minimal Handler with passive health checks
 // configured and a live caddy.Context so the fail-forgetter goroutine can
@@ -45,7 +98,7 @@ func newPassiveHandler(t *testing.T, maxFails int, failDuration time.Duration) (
 func provisionedStaticUpstream(t *testing.T, h *Handler, addr string) (*Upstream, func()) {
 	t.Helper()
 	u := &Upstream{Dial: addr}
-	h.provisionUpstream(u, false)
+	h.provisionUpstreams(UpstreamPool{u}, false)
 	return u, func() { _, _ = hosts.Delete(addr) }
 }
 
@@ -54,7 +107,7 @@ func provisionedStaticUpstream(t *testing.T, h *Handler, addr string) (*Upstream
 func provisionedDynamicUpstream(t *testing.T, h *Handler, addr string) (*Upstream, func()) {
 	t.Helper()
 	u := &Upstream{Dial: addr}
-	h.provisionUpstream(u, true)
+	h.provisionUpstreams(UpstreamPool{u}, true)
 	return u, func() {
 		dynamicHostsMu.Lock()
 		delete(dynamicHosts, addr)
@@ -221,7 +274,7 @@ func TestStaticUpstreamRecoversAfterFailDuration(t *testing.T) {
 }
 
 // TestStaticUpstreamHealthPersistedAcrossReprovisioning verifies that static
-// upstreams share a Host via the UsagePool, so a second call to provisionUpstream
+// upstreams share a Host via the UsagePool, so a second call to provisionUpstreams
 // for the same address (as happens on config reload) sees the accumulated state.
 func TestStaticUpstreamHealthPersistedAcrossReprovisioning(t *testing.T) {
 	resetDynamicHosts()
@@ -296,7 +349,7 @@ func TestDynamicUpstreamFailCountPersistedBetweenRequests(t *testing.T) {
 
 	// --- first request ---
 	u1 := &Upstream{Dial: "10.3.0.3:80"}
-	h.provisionUpstream(u1, true)
+	h.provisionUpstreams(UpstreamPool{u1}, true)
 	h.countFailure(u1)
 
 	if u1.Host.Fails() != 1 {
@@ -308,7 +361,7 @@ func TestDynamicUpstreamFailCountPersistedBetweenRequests(t *testing.T) {
 
 	// --- second request: brand-new *Upstream struct, same dial address ---
 	u2 := &Upstream{Dial: "10.3.0.3:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if u1.Host != u2.Host {
 		t.Fatal("expected both requests to share the same *Host pointer from dynamicHosts")
@@ -349,7 +402,7 @@ func TestDynamicUpstreamRecoveryAfterFailDuration(t *testing.T) {
 
 	// Re-provision (as a new request would) to get fresh *Upstream with policy set.
 	u2 := &Upstream{Dial: "10.3.0.4:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if !u2.Healthy() {
 		t.Errorf("dynamic upstream should recover to healthy after FailDuration, Fails=%d", u2.Host.Fails())
@@ -387,5 +440,123 @@ func TestDynamicUpstreamMaxRequestsFromUnhealthyRequestCount(t *testing.T) {
 	_ = u.Host.countRequest(1)
 	if !u.Full() {
 		t.Error("upstream should be full at UnhealthyRequestCount concurrent requests")
+	}
+}
+
+// TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil verifies that
+// countFailure logs errors using the passive health check logger instead of
+// dereferencing a nil Active health check logger.
+func TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil(t *testing.T) {
+	resetDynamicHosts()
+	h, cancel := newPassiveHandler(t, 1, time.Millisecond)
+	defer cancel()
+	core, logs := observer.New(zapcore.ErrorLevel)
+	h.HealthChecks.Passive.logger = zap.New(core)
+
+	u, cleanup := provisionedStaticUpstream(t, h, "10.9.0.1:80")
+	defer cleanup()
+
+	// Drive fails negative so countFail(1) returns an error and triggers logging.
+	u.Host.fails.Store(-2)
+	h.countFailure(u)
+
+	entries := logs.FilterMessage("could not count failure").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 'could not count failure' log entry, got %d", len(entries))
+	}
+}
+
+type errTransport struct {
+	err      error
+	attempts int
+}
+
+func (e *errTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	e.attempts++
+	return nil, e.err
+}
+
+// TestRequestErrorNotRetriedOrCounted checks that a 4xx from the transport
+// ends the proxy loop without marking the upstream as failing.
+func TestRequestErrorNotRetriedOrCounted(t *testing.T) {
+	for _, tc := range []struct {
+		status, attempts, fails int
+	}{
+		{status: http.StatusBadRequest, attempts: 1, fails: 0},
+		{status: http.StatusBadGateway, attempts: 2, fails: 2},
+	} {
+		h, cancel := newPassiveHandler(t, 5, time.Minute)
+		upstream, cleanup := provisionedStaticUpstream(t, h, "127.0.0.1:1")
+		tr := &errTransport{err: fmt.Errorf("wrapped: %w", caddyhttp.Error(tc.status, errors.New("no")))}
+		h.logger = zap.NewNop()
+		h.Transport = tr
+		h.Upstreams = UpstreamPool{upstream}
+		h.LoadBalancing = &LoadBalancing{Retries: 1, SelectionPolicy: &RoundRobinSelection{}}
+
+		req := prepareTestRequest(httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil }))
+		if err == nil {
+			t.Errorf("status %d: expected an error", tc.status)
+		}
+		if tr.attempts != tc.attempts || upstream.Host.Fails() != tc.fails {
+			t.Errorf("status %d: %d attempts and %d fails, want %d and %d",
+				tc.status, tr.attempts, upstream.Host.Fails(), tc.attempts, tc.fails)
+		}
+		cleanup()
+		cancel()
+	}
+}
+
+// TestClientBodyErrorNotCounted checks that an upstream isn't marked as
+// failing if the request failed because of the client.
+func TestClientBodyErrorNotCounted(t *testing.T) {
+	// some transports, such as HTTP/3, don't return the error of the body
+	readBody := func(r *http.Request) error {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return errors.New("stream reset")
+	}
+	for _, tc := range []struct {
+		name          string
+		bodyErr       error
+		roundTrip     func(*http.Request) error
+		status, fails int
+	}{
+		{"upload stalled", os.ErrDeadlineExceeded, readBody, http.StatusRequestTimeout, 0},
+		{"upload interrupted", io.ErrUnexpectedEOF, readBody, http.StatusBadRequest, 0},
+		{"upload too large", caddyhttp.Error(http.StatusRequestEntityTooLarge, errors.New("no")), readBody, http.StatusRequestEntityTooLarge, 0},
+		{"client left while dialing", nil, func(*http.Request) error { return NewDialError(context.Canceled) }, 499, 0},
+		{"upstream failed", nil, readBody, http.StatusBadGateway, 1},
+		{"upstream failed during upload", nil, func(r *http.Request) error {
+			_, _ = r.Body.Read(make([]byte, 1))
+			r.Body.Close()
+			return readBody(r)
+		}, http.StatusBadGateway, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cancel := newPassiveHandler(t, 5, time.Minute)
+			defer cancel()
+			upstream, cleanup := provisionedStaticUpstream(t, h, "127.0.0.1:1")
+			defer cleanup()
+			h.logger = zap.NewNop()
+			h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, tc.roundTrip(r) })
+			h.Upstreams = UpstreamPool{upstream}
+			h.LoadBalancing = &LoadBalancing{SelectionPolicy: &RoundRobinSelection{}}
+
+			body, client := io.Pipe()
+			go func() {
+				_, _ = client.Write([]byte("body"))
+				client.CloseWithError(tc.bodyErr)
+			}()
+			defer body.Close()
+			rec := httptest.NewRecorder()
+			err := h.ServeHTTP(rec, prepareTestRequest(httptest.NewRequest(http.MethodPost, "http://example.com/", body)), nil)
+			status := rec.Code
+			if herr, ok := errors.AsType[caddyhttp.HandlerError](err); ok {
+				status = herr.StatusCode
+			}
+			if status != tc.status || upstream.Host.Fails() != tc.fails {
+				t.Errorf("status %d and %d fails, want %d and %d (error: %v)", status, upstream.Host.Fails(), tc.status, tc.fails, err)
+			}
+		})
 	}
 }

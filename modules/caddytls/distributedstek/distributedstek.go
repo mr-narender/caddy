@@ -29,13 +29,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"runtime/debug"
 	"time"
 
 	"github.com/caddyserver/certmagic"
+	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
 )
 
@@ -57,6 +59,7 @@ type Provider struct {
 	stekConfig *caddytls.SessionTicketService
 	timer      *time.Timer
 	ctx        caddy.Context
+	logger     *zap.Logger
 }
 
 // CaddyModule returns the Caddy module information.
@@ -70,6 +73,7 @@ func (Provider) CaddyModule() caddy.ModuleInfo {
 // Provision provisions s.
 func (s *Provider) Provision(ctx caddy.Context) error {
 	s.ctx = ctx
+	s.logger = ctx.Logger()
 
 	// unpack the storage module to use, if different from the default
 	if s.Storage != nil {
@@ -89,6 +93,37 @@ func (s *Provider) Provision(ctx caddy.Context) error {
 		s.storage = ctx.Storage()
 	}
 
+	return nil
+}
+
+// UnmarshalCaddyfile sets up the provider from Caddyfile tokens. Syntax:
+//
+//	distributed {
+//	    storage <module> ...
+//	}
+func (s *Provider) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // consume provider name
+	if d.NextArg() {
+		return d.ArgErr()
+	}
+	for d.NextBlock(0) {
+		if d.Val() != "storage" {
+			return d.Errf("unrecognized option for distributed session ticket keys: %s", d.Val())
+		}
+		if !d.NextArg() {
+			return d.ArgErr()
+		}
+		name := d.Val()
+		modID := "caddy.storage." + name
+		unm, err := caddyfile.UnmarshalModule(d, modID)
+		if err != nil {
+			return err
+		}
+		if _, ok := unm.(caddy.StorageConverter); !ok {
+			return d.Errf("module %s is not a caddy.StorageConverter", modID)
+		}
+		s.Storage = caddyconfig.JSONModuleObject(unm, "module", name, nil)
+	}
 	return nil
 }
 
@@ -207,7 +242,7 @@ func (s *Provider) rotateKeys(oldSTEK distributedSTEK) (distributedSTEK, error) 
 func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) {
 	defer func() {
 		if err := recover(); err != nil {
-			log.Printf("[PANIC] distributed STEK rotation: %v\n%s", err, debug.Stack())
+			s.logger.Error("panic in distributed STEK rotation", zap.Any("error", err), zap.ByteString("stack", debug.Stack()))
 		}
 	}()
 	for {
@@ -215,22 +250,22 @@ func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) 
 		case <-s.timer.C:
 			dstek, err := s.getSTEK()
 			if err != nil {
-				// TODO: improve this handling
-				log.Printf("[ERROR] Loading STEK: %v", err)
+				s.logger.Error("loading STEK, will retry in 1 minute", zap.Error(err))
+				s.timer.Reset(time.Minute)
 				continue
 			}
 
-			// send the updated keys to the service
-			keysChan <- dstek.Keys
+			// send the updated keys to the service, or exit if stopped
+			select {
+			case keysChan <- dstek.Keys:
+			case <-doneChan:
+				return
+			}
 
-			// timer channel is already drained, so reset directly (see godoc)
 			s.timer.Reset(time.Until(dstek.NextRotation))
 
 		case <-doneChan:
-			// again, see godocs for why timer is stopped this way
-			if !s.timer.Stop() {
-				<-s.timer.C
-			}
+			s.timer.Stop()
 			return
 		}
 	}
@@ -246,5 +281,8 @@ const (
 	stekFileName = "stek/stek.bin"
 )
 
-// Interface guard
-var _ caddytls.STEKProvider = (*Provider)(nil)
+// Interface guards
+var (
+	_ caddytls.STEKProvider = (*Provider)(nil)
+	_ caddyfile.Unmarshaler = (*Provider)(nil)
+)

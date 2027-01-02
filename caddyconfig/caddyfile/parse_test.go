@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -318,8 +320,12 @@ func TestParseOneAndImport(t *testing.T) {
 		  dir1 "{}"`, false, []string{"localhost"}, []int{2}},
 
 		// quoted braces are literal arguments: they must not open/close blocks or swallow directives
-		{"localhost {\n dir1 \"{\" `}`\n dir2 \"}\"\n dir3 \"{\"\n}",
-			false, []string{"localhost"}, []int{3, 2, 2}},
+		{
+			"localhost {\n dir1 \"{\" `}`\n dir2 \"}\"\n dir3 \"{\"\n}",
+			false,
+			[]string{"localhost"},
+			[]int{3, 2, 2},
+		},
 
 		// quoted "{" as the last argument before a real block
 		{`localhost {
@@ -421,7 +427,8 @@ func TestRecursiveImport(t *testing.T) {
 	err = os.WriteFile(recursiveFile1, []byte(
 		`localhost
 		dir1
-		import recursive_import_test2`), 0o644)
+		import recursive_import_test2`,
+	), 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +462,8 @@ func TestRecursiveImport(t *testing.T) {
 	err = os.WriteFile(recursiveFile1, []byte(
 		`localhost
 		dir1
-		import `+recursiveFile2), 0o644)
+		import `+recursiveFile2,
+	), 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,6 +484,43 @@ func TestRecursiveImport(t *testing.T) {
 	}
 	if !isExpected(result) {
 		t.Error("relative+absolute import failed")
+	}
+}
+
+// TestParseImportInaccessibleFile ensures that an import path which exists
+// but cannot be accessed reports the underlying OS error instead of the
+// misleading "File to import not found" (issue #8161). A path through a
+// regular file fails stat with ENOTDIR, unlike a genuinely missing file,
+// which must keep the "not found" message. Windows reports that same path
+// as not existing instead, so the through-a-file case is skipped there;
+// the permission-denied case from the issue is unaffected.
+func TestParseImportInaccessibleFile(t *testing.T) {
+	testParseOne := func(input string) (ServerBlock, error) {
+		p := testParser(input)
+		p.Next() // parseOne doesn't call Next() to start, so we must
+		err := p.parseOne()
+		return p.block, err
+	}
+
+	if runtime.GOOS != "windows" {
+		_, err := testParseOne("import testdata/import_test1.txt/child.txt")
+		if err == nil {
+			t.Fatal("expected error importing through a regular file, got nil")
+		}
+		if strings.Contains(err.Error(), "not found") {
+			t.Errorf("expected OS error to be reported, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "child.txt") {
+			t.Errorf("expected error to name the import path, got: %v", err)
+		}
+	}
+
+	_, err := testParseOne("import testdata/not_found.txt")
+	if err == nil {
+		t.Fatal("expected error importing a missing file, got nil")
+	}
+	if !strings.Contains(err.Error(), "File to import not found") {
+		t.Errorf("expected 'File to import not found' for a missing file, got: %v", err)
 	}
 }
 
@@ -613,6 +658,69 @@ func TestParseAll(t *testing.T) {
 		:80
 		import A
 		`, true, [][]string{}},
+
+		// missing closing brace of the site block; the last directive
+		// having its own block must not mask it (issue #8374)
+		{`:8080 {
+			header {
+				X-Foo "bar"
+			}
+		`, true, [][]string{}},
+
+		// same, with the last directive's block written inline-nested
+		{`:8080 {
+			file_server {
+				browse
+			}
+		`, true, [][]string{}},
+
+		// unclosed global options block whose last directive has a block
+		{`{
+			servers {
+				protocols h1
+			}
+		`, true, [][]string{}},
+
+		// missing closing brace, last directive has no block
+		{`:8080 {
+			file_server
+		`, true, [][]string{}},
+
+		// extra closing brace after a site without braces (issue #8374)
+		{`:8080
+		file_server
+		}
+		`, true, [][]string{}},
+
+		// a closing brace must not separate two braceless sites
+		{`:8080
+		root /www/example.com
+		file_server
+		}
+
+		:3000
+		reverse_proxy localhost:9000
+		`, true, [][]string{}},
+
+		// valid controls: nested directive block as the last directive,
+		// site block closed afterwards
+		{`:8080 {
+			header {
+				X-Foo "bar"
+			}
+		}`, false, [][]string{
+			{":8080"},
+		}},
+
+		{`:8080 {
+			handle {
+				header {
+					X-Foo "bar"
+				}
+			}
+		}`, false, [][]string{
+			{":8080"},
+		}},
 	} {
 		p := testParser(test.input)
 		blocks, err := p.parseAll()
@@ -771,6 +879,46 @@ func TestImportReplacementInJSONWithBrace(t *testing.T) {
 	}
 }
 
+func TestArgsReplacerOutOfBoundsIndex(t *testing.T) {
+	for i, test := range []struct {
+		args   []string
+		input  string
+		expect string
+	}{
+		{
+			args:   []string{"a", "b"},
+			input:  "{args[1]}",
+			expect: "b",
+		},
+		{
+			args:   []string{"a", "b"},
+			input:  "{args[2]}",
+			expect: "{args[2]}",
+		},
+		{
+			args:   []string{"a", "b"},
+			input:  "{args[-1]}",
+			expect: "{args[-1]}",
+		},
+		{
+			args:   []string{"a", "b"},
+			input:  "{args.-1}",
+			expect: "{args.-1}",
+		},
+		{
+			args:   nil,
+			input:  "{args[-1]}",
+			expect: "{args[-1]}",
+		},
+	} {
+		repl := makeArgsReplacer(test.args)
+		actual := repl.ReplaceKnown(test.input, "")
+		if actual != test.expect {
+			t.Errorf("Test %d: Expected: '%s' but got '%s'", i, test.expect, actual)
+		}
+	}
+}
+
 func TestSnippets(t *testing.T) {
 	p := testParser(`
 		(common) {
@@ -836,6 +984,11 @@ func writeStringToTempFileOrDie(t *testing.T, str string) (pathToFile string) {
 	if err != nil {
 		panic(err) // get a stack trace so we know where this was called from.
 	}
+	t.Cleanup(func() {
+		if err := os.Remove(file.Name()); err != nil {
+			t.Logf("Failed to remove temp file %s: %v", file.Name(), err)
+		}
+	})
 	if _, err := file.WriteString(str); err != nil {
 		panic(err)
 	}
@@ -900,6 +1053,64 @@ func TestSnippetAcrossMultipleFiles(t *testing.T) {
 	}
 	if actual, expected := blocks[0].Segments[0][0].Text, "gzip"; expected != actual {
 		t.Errorf("Expected argument to be '%s' but was '%s'", expected, actual)
+	}
+}
+
+func TestSnippetRedeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second string
+		otherDir      bool // the second file is in another directory
+		wantErr       bool
+	}{
+		{name: "identical", first: "gzip foo\nerrors stderr", second: "gzip foo\nerrors stderr"},
+		{name: "identical in another directory", first: "gzip foo", second: "gzip foo", otherDir: true},
+		{name: "different spacing and comments", first: "gzip foo\nerrors", second: "\n\tgzip   foo # comment\n\n\terrors"},
+		{name: "same relative import", first: "import ./local.conf", second: "import ./local.conf"},
+		{name: "relative import in another directory", first: "import ./local.conf", second: "import ./local.conf", otherDir: true, wantErr: true},
+		{name: "different argument", first: "gzip foo", second: "gzip bar", wantErr: true},
+		{name: "extra argument", first: "gzip foo", second: "gzip foo bar", wantErr: true},
+		{name: "quoted argument", first: "gzip foo", second: `gzip "foo"`, wantErr: true},
+		{name: "different line breaks", first: "gzip foo", second: "gzip\nfoo", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first, second := filepath.Join(dir, "first.conf"), filepath.Join(dir, "second.conf")
+			if tc.otherDir {
+				second = filepath.Join(t.TempDir(), "second.conf")
+			}
+			for path, body := range map[string]string{first: tc.first, second: tc.second} {
+				if err := os.WriteFile(path, []byte("(common) {\n"+body+"\n}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			p := testParser("import " + first + "\nimport " + second + "\n")
+			_, err := p.parseAll()
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), "redeclaration of previously declared snippet common") {
+				t.Fatalf("expected a redeclaration error, got: %v", err)
+			}
+			if !strings.Contains(err.Error(), second+":1") {
+				t.Errorf("error doesn't point to the second declaration: %v", err)
+			}
+		})
+	}
+}
+
+func TestSnippetRedeclarationIsUsedOnce(t *testing.T) {
+	p := testParser("(common) {\ngzip foo\n}\n(common) {\ngzip foo\n}\nexample.com {\nimport common\n}")
+	blocks, err := p.parseAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 1 || len(blocks[0].Segments) != 1 {
+		t.Errorf("expected one block with one segment, got %+v", blocks)
 	}
 }
 
@@ -1072,6 +1283,84 @@ func TestImportedSnippetDefinitionRetainsBlockPlaceholder(t *testing.T) {
 	}
 }
 
+func TestResolveImportGlob(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "a.caddy"), []byte("a\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "b.caddy"), []byte("b\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, ".hidden.caddy"), []byte("h\n"), 0o600)
+	importer := filepath.Join(dir, "Caddyfile")
+	matches, _, err := resolveImportGlob(importer, "*.caddy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 2 { // dotfile skipped for glob
+		t.Errorf("got %d matches, want 2: %v", len(matches), matches)
+	}
+}
+
+func TestImportSnippetStartingWithEmptyPlaceholder(t *testing.T) {
+	for _, placeholder := range []string{"{block}", "{blocks.name}", "{args[:]}", "{block}\n{blocks.name}"} {
+		p := testParser("(s) {\n" + placeholder + "\nexample.com {\nrespond ok\n}\n}\nimport s\n")
+		blocks, err := p.parseAll()
+		if err != nil {
+			t.Errorf("%q: unexpected error: %v", placeholder, err)
+			continue
+		}
+		if len(blocks) != 1 || len(blocks[0].Keys) != 1 || blocks[0].Keys[0].Text != "example.com" {
+			t.Errorf("%q: expected one site block for example.com, got %+v", placeholder, blocks)
+		}
+	}
+}
+
 func testParser(input string) parser {
 	return parser{Dispenser: NewTestDispenser(input)}
+}
+
+func TestRepeatedImports(t *testing.T) {
+	const snippets = `
+		(header) {
+			header X-A 1
+		}
+		(nested) {
+			import header
+		}
+		(twice) {
+			{block}
+			{block}
+		}
+		`
+	const twice = "handle {\nheader X-A 1\nheader X-A 1\n}"
+	for i, tc := range []struct {
+		site     string
+		expected string
+	}{
+		{"import twice {\n header X-A 1\n}", "header X-A 1\nheader X-A 1"},
+		{"handle {\n import twice {\n header X-A 1\n }\n}", twice},
+		{"handle {\n import twice {\n import header\n }\n}", twice},
+		{"handle {\n import nested\n import nested\n}", twice},
+		{"import twice {\n import twice {\n import twice {\n respond\n }\n }\n}", strings.Repeat("\nrespond", 8)[1:]},
+	} {
+		p := testParser(snippets + ":80 {\n" + tc.site + "\n}")
+		blocks, err := p.parseAll()
+		if err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+		tokens := slices.Concat(blocks[0].Segments...)
+		actual := tokens[0].Text
+		for j, token := range tokens[1:] {
+			if isNextOnNewLine(tokens[j], token) {
+				actual += "\n" + token.Text
+			} else {
+				actual += " " + token.Text
+			}
+		}
+		if actual != tc.expected {
+			t.Errorf("Test %d: expected %q, got %q", i, tc.expected, actual)
+		}
+	}
+
+	p := testParser("(same_line) {\n{block} {block}\n}\n:80 {\nimport same_line {\nrespond\n}\n}")
+	if _, err := p.parseAll(); err == nil || !strings.Contains(err.Error(), "{block} is used more than once on the same line") {
+		t.Errorf("expected an error for two blocks on the same line, got: %v", err)
+	}
 }

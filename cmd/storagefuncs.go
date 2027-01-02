@@ -23,6 +23,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/caddyserver/certmagic"
 
@@ -51,8 +53,7 @@ func determineStorage(configFile string, configAdapter string) (*storVal, error)
 	err = json.Unmarshal(cfg, &tmpStruct)
 	if err != nil {
 		// default case, ignore the error
-		var jsonError *json.SyntaxError
-		if errors.As(err, &jsonError) {
+		if _, ok := errors.AsType[*json.SyntaxError](err); ok {
 			return nil, nil
 		}
 		return nil, err
@@ -118,14 +119,29 @@ func cmdImportStorage(fl Flags) (int, error) {
 			return caddy.ExitCodeFailedQuit, fmt.Errorf("reading archive: %v", err)
 		}
 
+		// storage has no directories; archives made with tar(1) include them
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		key := strings.TrimPrefix(hdr.Name, "./")
+		if !fs.ValidPath(key) || key == "." || strings.ContainsAny(key, `\:`) {
+			return caddy.ExitCodeFailedQuit, fmt.Errorf("invalid storage key in archive: %q", hdr.Name)
+		}
+		if _, err := filepath.Localize(key); err != nil {
+			return caddy.ExitCodeFailedQuit, fmt.Errorf("invalid storage key in archive %q: %w", hdr.Name, err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return caddy.ExitCodeFailedQuit, fmt.Errorf("unsupported archive entry type %d for %q", hdr.Typeflag, hdr.Name)
+		}
+
 		b, err := io.ReadAll(tr)
 		if err != nil {
 			return caddy.ExitCodeFailedQuit, fmt.Errorf("reading archive: %v", err)
 		}
 
-		err = stor.Store(ctx, hdr.Name, b)
+		err = stor.Store(ctx, key, b)
 		if err != nil {
-			return caddy.ExitCodeFailedQuit, fmt.Errorf("reading archive: %v", err)
+			return caddy.ExitCodeFailedQuit, fmt.Errorf("storing archive entry %q: %w", hdr.Name, err)
 		}
 	}
 
@@ -173,16 +189,22 @@ func cmdExportStorage(fl Flags) (int, error) {
 		return caddy.ExitCodeFailedStartup, err
 	}
 
-	// setup output
+	// setup output; the archive contains private keys, so only the owner may read it
 	var f *os.File
 	if exportStorageCmdOutputFlag == "-" {
 		f = os.Stdout
 	} else {
-		f, err = os.Create(exportStorageCmdOutputFlag)
+		f, err = os.OpenFile(exportStorageCmdOutputFlag, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return caddy.ExitCodeFailedStartup, fmt.Errorf("opening output file: %v", err)
 		}
 		defer f.Close()
+		// the file may already exist with a wider mode; leave devices and pipes alone
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+			if err := f.Chmod(0o600); err != nil {
+				return caddy.ExitCodeFailedStartup, fmt.Errorf("restricting output file: %v", err)
+			}
+		}
 	}
 
 	// `IsTerminal: true` keys hold the values we
@@ -209,7 +231,7 @@ func cmdExportStorage(fl Flags) (int, error) {
 			}
 
 			hdr := &tar.Header{
-				Name:    k,
+				Name:    filepath.ToSlash(k),
 				Mode:    0o600,
 				Size:    int64(len(v)),
 				ModTime: info.Modified,

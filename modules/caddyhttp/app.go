@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
@@ -76,6 +75,7 @@ func init() {
 // `{http.request.orig_uri.path.*}` | Parts of the original path, split by `/` (0-based from left)
 // `{http.request.orig_uri.path.dir}` | The request's original directory
 // `{http.request.orig_uri.path.file}` | The request's original filename
+// `{http.request.orig_uri.path.file_escaped}` | The request's original filename, percent-encoded as in the request's escaped path
 // `{http.request.orig_uri.query}` | The request's original query string (without `?`)
 // `{http.request.orig_uri.prefixed_query}` | The request's original query string with a `?` prefix, if non-empty
 // `{http.request.port}` | The port part of the request's Host header
@@ -95,6 +95,7 @@ func init() {
 // `{http.request.tls.proto_mutual}` | The negotiated next protocol was advertised by the server
 // `{http.request.tls.server_name}` | The server name requested by the client, if any
 // `{http.request.tls.ech}` | Whether ECH was offered by the client and accepted by the server
+// `{http.request.tls.curve}` | The negotiated key exchange mechanism (curve or group), if any
 // `{http.request.tls.client.fingerprint}` | The SHA256 checksum of the client certificate
 // `{http.request.tls.client.public_key}` | The public key of the client certificate.
 // `{http.request.tls.client.public_key_sha256}` | The SHA256 checksum of the client's public key.
@@ -215,8 +216,6 @@ func (app *App) Provision(ctx caddy.Context) error {
 	if app.Metrics != nil {
 		app.Metrics.init = sync.Once{}
 		app.Metrics.httpMetrics = &httpMetrics{}
-		// Scan config for allowed hosts to prevent cardinality explosion
-		app.Metrics.scanConfigForHosts(app)
 		if err := app.Metrics.provisionOTLP(ctx); err != nil {
 			return err
 		}
@@ -242,6 +241,7 @@ func (app *App) Provision(ctx caddy.Context) error {
 
 		// only enable access logs if configured
 		if srv.Logs != nil {
+			srv.Logs.normalizeLoggerNames()
 			srv.accessLogger = app.logger.Named("log.access")
 			if srv.Logs.Trace {
 				srv.traceLogger = app.logger.Named("log.trace")
@@ -417,6 +417,9 @@ func (app *App) Provision(ctx caddy.Context) error {
 			srv.MaxWriteChunk = DefaultMaxWriteChunk
 		}
 	}
+	if app.Metrics != nil {
+		app.Metrics.scanConfigForHosts(app)
+	}
 	ctx.Context = oldContext
 	return nil
 }
@@ -491,45 +494,25 @@ func (app *App) Start() error {
 			Handler:           srv,
 			ErrorLog:          serverLogger,
 			Protocols:         new(http.Protocols),
-			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-				if nc, ok := c.(interface{ tlsNetConn() net.Conn }); ok {
-					getTlsConStateFunc := sync.OnceValue(func() *tls.ConnectionState {
-						tlsConnState := nc.tlsNetConn().(connectionStater).ConnectionState()
-						return &tlsConnState
-					})
-					ctx = context.WithValue(ctx, tlsConnectionStateFuncCtxKey, getTlsConStateFunc)
-				}
-				return ctx
-			},
 		}
 
-		// disable HTTP/2, which we enabled by default during provisioning
+		// remove advertised ALPN protocols that are not actually enabled by the server
 		if !srv.protocol("h2") {
-			srv.server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
 			removeTLSALPN(srv, "h2")
+		} else {
+			srv.server.Protocols.SetHTTP2(true)
 		}
 		if !srv.protocol("h1") {
 			removeTLSALPN(srv, "http/1.1")
-		}
-
-		// configure the http versions the server will serve
-		if srv.protocol("h1") {
+		} else {
 			srv.server.Protocols.SetHTTP1(true)
 		}
 
+		// also needed for h2, because net/http doesn't recognize the connection as
+		// TLS if a listener wrapper hides that; http2Listener only accepts
+		// unencrypted connections as HTTP/2 if h2c is enabled for the listener
 		if srv.protocol("h2") || srv.protocol("h2c") {
-			// skip setting h2 because if NextProtos is present, it's list of alpn versions will take precedence.
-			// it will always be present because http2.ConfigureServer will populate that field
-			// enabling h2c because some listener wrapper will wrap the connection that is no longer *tls.Conn
-			// However, we need to handle the case that if the connection is h2c but h2c is not enabled. We identify
-			// this type of connection by checking if it's behind a TLS listener wrapper or if it implements tls.ConnectionState.
 			srv.server.Protocols.SetUnencryptedHTTP2(true)
-			// when h2c is enabled but h2 disabled, we already removed h2 from NextProtos
-			// the handshake will never succeed with h2
-			// http2.ConfigureServer will enable the server to handle both h2 and h2c
-			h2server := new(http2.Server)
-			//nolint:errcheck
-			http2.ConfigureServer(srv.server, h2server)
 		}
 
 		// this TLS config is used by the std lib to choose the actual TLS config for connections
@@ -603,11 +586,10 @@ func (app *App) Start() error {
 						ln = srv.listenerWrappers[i].WrapListener(ln)
 					}
 
-					// check if the connection is h2c
 					ln = &http2Listener{
 						useTLS:   useTLS,
 						useH1:    h1ok,
-						useH2:    h2ok || h2cok,
+						useH2:    h2ok && useTLS || h2cok,
 						Listener: ln,
 						logger:   app.logger,
 					}
@@ -652,6 +634,15 @@ func (app *App) Start() error {
 					}
 
 					if useTLS {
+						// HTTP/3 is on by default, but some networks don't support it (like fd, or
+						// from a plugin); that's only an error if no other protocol is served
+						if _, err := getHTTP3Network(listenAddr.Network); err != nil && (h1ok || h2ok || h2cok) {
+							app.logger.Info("HTTP/3 skipped because the network doesn't support it; remove h3 from this listener's protocols",
+								zap.String("network", listenAddr.Network),
+								zap.String("addr", hostport))
+							continue
+						}
+
 						// enable HTTP/3 if configured
 						app.logger.Info("enabling HTTP/3 listener", zap.String("addr", hostport))
 						if err := srv.serveHTTP3(listenAddr.At(portOffset), tlsCfg); err != nil {
@@ -716,6 +707,10 @@ func (w stdlibLogRouter) Write(p []byte) (int, error) {
 
 // Stop gracefully shuts down the HTTP server.
 func (app *App) Stop() error {
+	return app.stop(caddy.Exiting())
+}
+
+func (app *App) stop(exiting bool) error {
 	ctx := context.Background()
 
 	// see if any listeners in our config will be closing or if they are continuing
@@ -747,11 +742,18 @@ func (app *App) Stop() error {
 	}
 
 	// enforce grace period if configured
+	var finishedShutdown sync.WaitGroup
 	if app.GracePeriod > 0 {
 		var cancel context.CancelFunc
 		timeout := time.Duration(app.GracePeriod)
 		ctx, cancel = context.WithTimeoutCause(ctx, timeout, fmt.Errorf("server graceful shutdown %ds timeout", int(timeout.Seconds())))
-		defer cancel()
+		defer func() {
+			// A reload must leave the grace period alive while its requests finish.
+			go func() {
+				finishedShutdown.Wait()
+				cancel()
+			}()
+		}()
 		app.logger.Info("servers shutting down; grace period initiated", zap.Duration("duration", timeout))
 	} else {
 		app.logger.Info("servers shutting down with eternal grace period")
@@ -765,7 +767,7 @@ func (app *App) Stop() error {
 	// old servers are no longer accepting new connections
 	// (* the scheduler might still pause them right before
 	// calling Shutdown(), but it's unlikely)
-	var startedShutdown, finishedShutdown sync.WaitGroup
+	var startedShutdown sync.WaitGroup
 
 	// these will run in goroutines
 	stopServer := func(server *Server) {
@@ -784,6 +786,8 @@ func (app *App) Stop() error {
 			app.logger.Error("server shutdown",
 				zap.Error(err),
 				zap.Strings("addresses", server.Listen))
+			// unlike http3.Server, Shutdown leaves connections open when ctx expires
+			_ = server.server.Close()
 		}
 	}
 	stopH3Server := func(server *Server) {
@@ -803,11 +807,35 @@ func (app *App) Stop() error {
 			}
 		}
 
+		// ServeQUICConn connections are not in the HTTP/3 server's set, so
+		// Shutdown does not wait for them and, with none tracked, it closes
+		// the server immediately. webtransport.Server.Close would do that
+		// too. waitWebTransportConns keeps the sockets up until the accept
+		// loops finish. GracePeriod 0 is eternal: the wait ends when the
+		// peer leaves, and the session is not force-closed. A finite grace
+		// period closes sessions at the deadline, while the sockets are
+		// still up, so the close capsule can reach the client.
+		// The close below is for a session whose loop already returned.
+		// Fallback HTTP/3 servers are drained at the same time so an
+		// active request on a reused non-WebTransport listener gets this
+		// grace period instead of dying when the packet conn closes.
+		fbErr := make(chan error, 1)
+		go func() {
+			fbErr <- server.shutdownFallbackHTTP3(ctx)
+		}()
+		server.waitWebTransportConns(ctx)
+		server.closeWebTransportSessions()
+
 		if err := server.h3server.Shutdown(ctx); err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(err, context.DeadlineExceeded) {
 				err = cause
 			}
 			app.logger.Error("HTTP/3 server shutdown",
+				zap.Error(err),
+				zap.Strings("addresses", server.Listen))
+		}
+		if err := <-fbErr; err != nil {
+			app.logger.Error("HTTP/3 fallback shutdown",
 				zap.Error(err),
 				zap.Strings("addresses", server.Listen))
 		}
@@ -829,6 +857,14 @@ func (app *App) Stop() error {
 		go stopH3Server(server)
 	}
 
+	shutdownDone := make(chan struct{})
+	pendingServerShutdowns.Store(shutdownDone, struct{}{})
+	go func() {
+		finishedShutdown.Wait()
+		close(shutdownDone)
+		pendingServerShutdowns.Delete(shutdownDone)
+	}()
+
 	// block until all the goroutines have been run by the scheduler;
 	// this means that they have likely called Shutdown() by now
 	startedShutdown.Wait()
@@ -840,8 +876,19 @@ func (app *App) Stop() error {
 	// if the process isn't exiting (but note that frequent config
 	// reloads with long grace periods for a sustained length of time
 	// may deplete resources)
-	if caddy.Exiting() {
+	if exiting {
 		finishedShutdown.Wait()
+
+		// Responses from earlier configurations must finish before the process exits.
+		pendingServerShutdowns.Range(func(done, _ any) bool {
+			select {
+			case <-done.(chan struct{}):
+				return true
+			case <-ctx.Done():
+				app.logger.Error("waiting for previous server shutdowns", zap.Error(context.Cause(ctx)))
+				return false
+			}
+		})
 	}
 
 	// run stop callbacks now that the server shutdowns are complete
@@ -909,6 +956,9 @@ const (
 	defaultReadIdleTimeout  = caddy.Duration(time.Minute)
 	defaultWriteIdleTimeout = caddy.Duration(time.Minute)
 )
+
+// Reloads outlive their app, so termination must track shutdowns across configurations.
+var pendingServerShutdowns sync.Map
 
 // Interface guards
 var (

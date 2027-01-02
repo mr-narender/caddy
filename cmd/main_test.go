@@ -3,10 +3,48 @@ package caddycmd
 import (
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
 )
+
+func TestParseEnvFileComments(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{"apostrophe", "don't # comment", "don't"},
+		{"embedded quote", `12" # inches`, `12"`},
+		{"escaped quote", `"a\"#b" # comment`, `a"#b`},
+		{"multiline", "\"first\n# second\" # comment", "first\n# second"},
+		{"single quotes", "'first\nsecond#'\t# comment", "first\nsecond#"},
+		{"trailing whitespace", "\"first\nsecond\"  ", "first\nsecond"},
+		{"even backslashes", `"path\\" # comment`, `path\\`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseEnvFile(strings.NewReader("KEY=" + tc.value + "\nNEXT=ok"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]string{"KEY": tc.want, "NEXT": "ok"}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestParseEnvFileUnterminatedQuote(t *testing.T) {
+	for _, input := range []string{"KEY=\"", "KEY='open\nNEXT=ok", "KEY=\"escaped\\\""} {
+		if _, err := parseEnvFile(strings.NewReader(input)); err == nil {
+			t.Errorf("expected error for %q", input)
+		}
+	}
+}
 
 func TestParseEnvFile(t *testing.T) {
 	for i, tc := range []struct {
@@ -152,6 +190,24 @@ here"
 				"KEY":        "value",
 				"WHITESPACE": "   foo bar ",
 				"OTHER_KEY":  "Some Value",
+			},
+		},
+		{
+			input: `
+				KEY=value
+				HASH_IN_DOUBLE_QUOTES="abc#123"
+				HASH_IN_SINGLE_QUOTES='x # y'
+				QUOTED_THEN_COMMENT="quoted value" # trailing comment
+				UNQUOTED_WITH_COMMENT=plain#comment
+				OTHER_KEY=Some Value
+			`,
+			expect: map[string]string{
+				"KEY":                   "value",
+				"HASH_IN_DOUBLE_QUOTES": "abc#123",
+				"HASH_IN_SINGLE_QUOTES": "x # y",
+				"QUOTED_THEN_COMMENT":   "quoted value",
+				"UNQUOTED_WITH_COMMENT": "plain",
+				"OTHER_KEY":             "Some Value",
 			},
 		},
 	} {
@@ -350,4 +406,76 @@ func Test_isCaddyfile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// watchTestApp reports its label each time a config containing it is started.
+type watchTestApp struct {
+	Label string `json:"label"`
+}
+
+var watchTestAppStarted = make(chan string, 10)
+
+func init() {
+	caddy.RegisterModule(watchTestApp{})
+}
+
+func (watchTestApp) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "watch_test",
+		New: func() caddy.Module { return new(watchTestApp) },
+	}
+}
+
+func (a *watchTestApp) Start() error {
+	watchTestAppStarted <- a.Label
+	return nil
+}
+
+func (*watchTestApp) Stop() error { return nil }
+
+func TestWatchConfigFileKeepsWatchingAfterLoadError(t *testing.T) {
+	t.Cleanup(func() { _ = caddy.Stop() })
+
+	configFile := filepath.Join(t.TempDir(), "caddy.json")
+	writeConfig := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(configFile, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configWithLabel := func(label string) string {
+		return `{"admin": {"disabled": true, "config": {"persist": false}}, "apps": {"watch_test": {"label": "` + label + `"}}}`
+	}
+	expectReload := func(label string) {
+		t.Helper()
+		select {
+		case got := <-watchTestAppStarted:
+			if got != label {
+				t.Fatalf("expected config %q to be loaded, got %q", label, got)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("config %q was not loaded", label)
+		}
+	}
+
+	writeConfig(configWithLabel("initial"))
+	go watchConfigFile(configFile, "")
+	time.Sleep(500 * time.Millisecond) // let the watcher read the initial config
+
+	writeConfig(configWithLabel("first"))
+	expectReload("first")
+
+	// an invalid config must not end the watcher
+	writeConfig(`{"admin": `)
+	time.Sleep(1500 * time.Millisecond) // more than one polling interval
+	writeConfig(configWithLabel("second"))
+	expectReload("second")
+
+	// neither must a missing file; editors may briefly remove it when saving
+	if err := os.Remove(configFile); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	writeConfig(configWithLabel("third"))
+	expectReload("third")
 }

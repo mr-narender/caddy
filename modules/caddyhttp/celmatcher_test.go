@@ -21,9 +21,11 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
 
 var (
@@ -42,14 +44,15 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 -----END CERTIFICATE-----`)
 
 	matcherTests = []struct {
-		name              string
-		expression        *MatchExpression
-		urlTarget         string
-		httpMethod        string
-		httpHeader        *http.Header
-		wantErr           bool
-		wantResult        bool
-		clientCertificate []byte
+		name                 string
+		expression           *MatchExpression
+		urlTarget            string
+		httpMethod           string
+		httpHeader           *http.Header
+		wantErr              bool
+		wantResult           bool
+		clientCertificate    []byte
+		tlsHandshakeComplete *bool
 	}{
 		{
 			name: "boolean matches succeed for placeholder http.request.tls.client.subject",
@@ -59,6 +62,49 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 			clientCertificate: clientCert,
 			urlTarget:         "https://example.com/foo",
 			wantResult:        true,
+		},
+		{
+			name: "client fingerprint is empty without a client certificate",
+			expression: &MatchExpression{
+				Expr: "{http.request.tls.client.fingerprint} != ''",
+			},
+			urlTarget:  "https://example.com/foo",
+			wantResult: false,
+		},
+		{
+			name: "client fingerprint is not empty with a client certificate",
+			expression: &MatchExpression{
+				Expr: "{http.request.tls.client.fingerprint} != ''",
+			},
+			clientCertificate: clientCert,
+			urlTarget:         "https://example.com/foo",
+			wantResult:        true,
+		},
+		{
+			name: "missing cookie placeholder is null",
+			expression: &MatchExpression{
+				Expr: "{http.request.cookie.foo} != null",
+			},
+			urlTarget:  "https://example.com/foo",
+			wantResult: false,
+		},
+		{
+			name: "present cookie placeholder is not null",
+			expression: &MatchExpression{
+				Expr: "{http.request.cookie.foo} != null",
+			},
+			urlTarget:  "https://example.com/foo",
+			httpHeader: &http.Header{"Cookie": []string{"foo=bar"}},
+			wantResult: true,
+		},
+		{
+			name: "empty cookie placeholder is not null",
+			expression: &MatchExpression{
+				Expr: "{http.request.cookie.foo} != null",
+			},
+			urlTarget:  "https://example.com/foo",
+			httpHeader: &http.Header{"Cookie": []string{"foo="}},
+			wantResult: true,
 		},
 		{
 			name: "header matches (MatchHeader)",
@@ -333,6 +379,124 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 			wantErr: true,
 		},
 		{
+			name: "tls('complete') matches when handshake is complete (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('complete')`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(true),
+			wantResult:           true,
+		},
+		{
+			name: "tls('complete') does not match when handshake is incomplete (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('complete')`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(false),
+			wantResult:           false,
+		},
+		{
+			name: "tls('early_data') matches an incomplete handshake (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('early_data')`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(false),
+			wantResult:           true,
+		},
+		{
+			name: "tls('early_data') does not match a complete handshake (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('early_data')`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(true),
+			wantResult:           false,
+		},
+		{
+			name: "tls() matches any TLS connection regardless of handshake state, complete (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls()`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(true),
+			wantResult:           true,
+		},
+		{
+			name: "tls() matches any TLS connection regardless of handshake state, incomplete (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls()`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(false),
+			wantResult:           true,
+		},
+		{
+			name: "tls('any') is equivalent to tls(), complete (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('any')`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(true),
+			wantResult:           true,
+		},
+		{
+			name: "tls('any') is equivalent to tls(), incomplete (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('any')`,
+			},
+			urlTarget:            "https://example.com",
+			tlsHandshakeComplete: boolPtr(false),
+			wantResult:           true,
+		},
+		{
+			name: "tls invocation error wrong arg type (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls(true)`,
+			},
+			wantErr: true,
+		},
+		{
+			name: "tls invocation error unrecognized string value (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('bogus')`,
+			},
+			wantErr: true,
+		},
+		{
+			name: "tls('early_data') does not match a plain non-TLS request (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('early_data')`,
+			},
+			urlTarget:  "http://example.com",
+			wantResult: false,
+		},
+		{
+			name: "tls('complete') does not match a plain non-TLS request (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('complete')`,
+			},
+			urlTarget:  "http://example.com",
+			wantResult: false,
+		},
+		{
+			name: "tls() does not match a plain non-TLS request (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls()`,
+			},
+			urlTarget:  "http://example.com",
+			wantResult: false,
+		},
+		{
+			name: "tls('any') does not match a plain non-TLS request (MatchTLS)",
+			expression: &MatchExpression{
+				Expr: `tls('any')`,
+			},
+			urlTarget:  "http://example.com",
+			wantResult: false,
+		},
+		{
 			name: "query does not match against a specific value (MatchQuery)",
 			expression: &MatchExpression{
 				Expr: `query({"debug": "1"})`,
@@ -521,6 +685,13 @@ func TestMatchExpressionMatch(t *testing.T) {
 				}
 			}
 
+			if tc.tlsHandshakeComplete != nil {
+				if req.TLS == nil {
+					req.TLS = &tls.ConnectionState{}
+				}
+				req.TLS.HandshakeComplete = *tc.tlsHandshakeComplete
+			}
+
 			matches, err := tc.expression.MatchWithError(req)
 			if err != nil {
 				t.Errorf("MatchExpression.Match() error = %v", err)
@@ -566,6 +737,12 @@ func BenchmarkMatchExpressionMatch(b *testing.B) {
 					PeerCertificates: []*x509.Certificate{cert},
 				}
 			}
+			if tc.tlsHandshakeComplete != nil {
+				if req.TLS == nil {
+					req.TLS = &tls.ConnectionState{}
+				}
+				req.TLS.HandshakeComplete = *tc.tlsHandshakeComplete
+			}
 			b.ResetTimer()
 			for b.Loop() {
 				tc.expression.MatchWithError(req)
@@ -601,6 +778,87 @@ func TestMatchExpressionProvision(t *testing.T) {
 			defer cancel()
 			if err := tt.expression.Provision(ctx); (err != nil) != tt.wantErr {
 				t.Errorf("MatchExpression.Provision() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestMatchExpressionUnmarshalCaddyfileRepeated(t *testing.T) {
+	for _, input := range []string{`
+		expression {http.request.method} == 'GET'
+		expression {http.request.uri.path}.startsWith('/public/')
+	`, `
+		expression "{http.request.method} == 'GET'"
+		expression {http.request.uri.path}.startsWith('/public/')
+	`} {
+		d := caddyfile.NewTestDispenser(input)
+		m := new(MatchExpression)
+		err := m.UnmarshalCaddyfile(d)
+		if err == nil || !strings.Contains(err.Error(), "repeated expression matchers are not supported") {
+			t.Errorf("UnmarshalCaddyfile() error = %v, want repeated expression error (expression: %s)", err, m.Expr)
+		}
+	}
+}
+
+func TestMatchExpressionUnmarshalCaddyfileNamesRegexp(t *testing.T) {
+	for _, input := range []string{
+		"expression path_regexp('^/v([0-9]+)/') && {http.request.method} == 'GET'",
+		"expression `path_regexp('^/v([0-9]+)/') && {http.request.method} == 'GET'`",
+	} {
+		d := caddyfile.NewTestDispenser(input)
+		d.SetContext(caddyfile.MatcherNameCtxKey, "api")
+		m := new(MatchExpression)
+		if err := m.UnmarshalCaddyfile(d); err != nil {
+			t.Fatalf("UnmarshalCaddyfile() error = %v", err)
+		}
+
+		caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+		defer cancel()
+		if err := m.Provision(caddyCtx); err != nil {
+			t.Fatalf("Provision() error = %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/v2/users", nil)
+		repl := caddy.NewReplacer()
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		addHTTPVarsToReplacer(repl, req, httptest.NewRecorder())
+
+		if matches, err := m.MatchWithError(req); err != nil || !matches {
+			t.Fatalf("MatchWithError() = %v, %v, want a match (expression: %s)", matches, err, m.Expr)
+		}
+		if got, _ := repl.GetString("http.regexp.api.1"); got != "2" {
+			t.Errorf("http.regexp.api.1 = %q, want 2 (expression: %s)", got, m.Expr)
+		}
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestMatchExpressionUnmarshalJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    MatchExpression
+		wantErr bool
+	}{
+		{name: "string shorthand", input: `"path('/foo')"`, want: MatchExpression{Expr: "path('/foo')"}},
+		{name: "object with expr only", input: `{"expr":"path('/foo')"}`, want: MatchExpression{Expr: "path('/foo')"}},
+		{name: "object with expr and name", input: `{"expr":"path('/foo')","name":"foo"}`, want: MatchExpression{Expr: "path('/foo')", Name: "foo"}},
+		{name: "empty object", input: `{}`, want: MatchExpression{}},
+		{name: "empty input", input: ``, wantErr: true},
+		{name: "invalid json", input: `{invalid`, wantErr: true},
+		{name: "non-string expr", input: `{"expr":123}`, wantErr: true},
+		{name: "non-string name", input: `{"expr":"true","name":456}`, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got MatchExpression
+			err := got.UnmarshalJSON([]byte(tc.input))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("UnmarshalJSON(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+			if !tc.wantErr && (got.Expr != tc.want.Expr || got.Name != tc.want.Name) {
+				t.Fatalf("UnmarshalJSON(%q) = {Expr:%q Name:%q}, want {Expr:%q Name:%q}", tc.input, got.Expr, got.Name, tc.want.Expr, tc.want.Name)
 			}
 		})
 	}

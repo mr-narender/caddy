@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
@@ -92,6 +93,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 	if h.Request != nil {
 		h.Request.ApplyToRequest(r)
+
+		// trailers arrive with the end of the body, so the reverse
+		// proxy has to know which fields must not come back in them
+		if len(h.Request.Delete) > 0 {
+			deleted, _ := caddyhttp.GetVar(r.Context(), DeletedFieldsVarKey).([]string)
+			caddyhttp.SetVar(r.Context(), DeletedFieldsVarKey, append(deleted, h.Request.Delete...))
+		}
 	}
 
 	if h.Response != nil {
@@ -109,6 +117,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 	return next.ServeHTTP(w, r)
 }
+
+// DeletedFieldsVarKey is the variable name used to store the
+// names (or patterns) of the deleted request header fields.
+const DeletedFieldsVarKey = "headers.deleted_request_fields"
 
 // HeaderOps defines manipulations for HTTP headers.
 type HeaderOps struct {
@@ -136,8 +148,24 @@ func (ops *HeaderOps) Provision(_ caddy.Context) error {
 	if ops == nil {
 		return nil // it's possible no ops are configured; fix #6893
 	}
+	if len(ops.Set) > 0 {
+		set := make(http.Header, len(ops.Set))
+		var fields []string
+		for fieldName := range ops.Set {
+			fields = append(fields, fieldName)
+		}
+		sort.Strings(fields)
+		for _, fieldName := range fields {
+			canonical := http.CanonicalHeaderKey(fieldName)
+			set[canonical] = append(set[canonical], ops.Set[fieldName]...)
+		}
+		ops.Set = set
+	}
 	for fieldName, replacements := range ops.Replace {
 		for i, r := range replacements {
+			if r.Search == "" && r.SearchRegexp == "" {
+				return fmt.Errorf("replacement %d for header field '%s': the text to search for cannot be empty", i, fieldName)
+			}
 			if r.SearchRegexp == "" {
 				continue
 			}
@@ -191,7 +219,8 @@ type Replacement struct {
 	// The substring to search for.
 	Search string `json:"search,omitempty"`
 
-	// The regular expression to search with.
+	// The regular expression to search with. Placeholder-dependent expressions
+	// are compiled once per operation; invalid expanded expressions are skipped.
 	SearchRegexp string `json:"search_regexp,omitempty"`
 
 	// The string with which to replace matches.
@@ -242,12 +271,19 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 
 	// set
 	for fieldName, vals := range ops.Set {
-		fieldName = repl.ReplaceKnown(fieldName, "")
-		var newVals []string
+		if expanded := repl.ReplaceKnown(fieldName, ""); expanded != fieldName {
+			fieldName = http.CanonicalHeaderKey(expanded)
+		}
+		newVals := make([]string, len(vals))
 		for i := range vals {
-			// append to new slice so we don't overwrite
-			// the original values in ops.Set
-			newVals = append(newVals, repl.ReplaceKnown(vals[i], ""))
+			newVals[i] = repl.ReplaceKnown(vals[i], "")
+		}
+		if fieldName == "Set-Cookie" && len(newVals) > 1 {
+			hdr.Del(fieldName)
+			for _, val := range newVals {
+				hdr.Add(fieldName, val)
+			}
+			continue
 		}
 		hdr.Set(fieldName, strings.Join(newVals, ","))
 	}
@@ -286,53 +322,36 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 	for fieldName, replacements := range ops.Replace {
 		fieldName = http.CanonicalHeaderKey(repl.ReplaceKnown(fieldName, ""))
 
-		// all fields...
-		if fieldName == "*" {
-			for _, r := range replacements {
-				search := repl.ReplaceKnown(r.Search, "")
-				replace := repl.ReplaceKnown(r.Replace, "")
-				for fieldName, vals := range hdr {
-					for i := range vals {
-						if r.re != nil {
-							// Use precompiled regular expressions
-							hdr[fieldName][i] = r.re.ReplaceAllString(hdr[fieldName][i], replace)
-						} else if r.SearchRegexp != "" {
-							// Runtime compilation of regular expressions
-							searchRegexp := repl.ReplaceKnown(r.SearchRegexp, "")
-							if re, err := regexp.Compile(searchRegexp); err == nil {
-								hdr[fieldName][i] = re.ReplaceAllString(hdr[fieldName][i], replace)
-							}
-							// If compilation fails, skip this replacement
-						} else {
-							hdr[fieldName][i] = strings.ReplaceAll(hdr[fieldName][i], search, replace)
-						}
-					}
-				}
-			}
-			continue
-		}
-
-		// ...or only with the named field
 		for _, r := range replacements {
 			search := repl.ReplaceKnown(r.Search, "")
 			replace := repl.ReplaceKnown(r.Replace, "")
-			for hdrFieldName, vals := range hdr {
-				// see issue #4330 for why we don't simply use hdr[fieldName]
-				if http.CanonicalHeaderKey(hdrFieldName) != fieldName {
+			re := r.re
+			if re == nil && r.SearchRegexp != "" {
+				var err error
+				search = repl.ReplaceKnown(r.SearchRegexp, "")
+				re, err = regexp.Compile(search)
+				if err != nil {
 					continue
 				}
-				for i := range vals {
-					if r.re != nil {
-						hdr[hdrFieldName][i] = r.re.ReplaceAllString(hdr[hdrFieldName][i], replace)
-					} else if r.SearchRegexp != "" {
-						searchRegexp := repl.ReplaceKnown(r.SearchRegexp, "")
-						if re, err := regexp.Compile(searchRegexp); err == nil {
-							hdr[hdrFieldName][i] = re.ReplaceAllString(hdr[hdrFieldName][i], replace)
-						}
+			}
+			if r.re == nil && search == "" {
+				continue // would match between every character
+			}
+			for hdrFieldName, vals := range hdr {
+				// see issue #4330 for why we don't simply use hdr[fieldName]
+				if fieldName != "*" && http.CanonicalHeaderKey(hdrFieldName) != fieldName {
+					continue
+				}
+				// never write in place: the backing array may be shared across requests
+				newVals := make([]string, len(vals))
+				for i, v := range vals {
+					if re != nil {
+						newVals[i] = re.ReplaceAllString(v, replace)
 					} else {
-						hdr[hdrFieldName][i] = strings.ReplaceAll(hdr[hdrFieldName][i], search, replace)
+						newVals[i] = strings.ReplaceAll(v, search, replace)
 					}
 				}
+				hdr[hdrFieldName] = newVals
 			}
 		}
 	}

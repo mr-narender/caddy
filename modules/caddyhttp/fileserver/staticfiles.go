@@ -23,14 +23,17 @@ import (
 	weakrand "math/rand/v2"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
-	"unicode/utf8"
+	"unicode"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -128,9 +131,11 @@ type FileServer struct {
 	// comparisons are made. For maximum clarity and explicitness, use complete,
 	// absolute paths; or, for greater portability, use relative paths instead.
 	//
-	// Note that hide comparisons are case-sensitive. On case-insensitive
-	// filesystems, requests with different path casing may still resolve to the
-	// same file or directory on disk, so hide should not be treated as a
+	// Entries without glob characters are compared ignoring letter case, since
+	// case-insensitive filesystems open differently cased paths as the same
+	// file; glob patterns are compared case-sensitively. Hide is a best-effort
+	// filter: glob patterns, Unicode normalization variants, symlinks and hard
+	// links can still reach hidden files, so hide should not be treated as a
 	// security boundary for sensitive paths.
 	Hide []string `json:"hide,omitempty"`
 
@@ -180,6 +185,9 @@ type FileServer struct {
 
 	fsmap caddy.FileSystems
 
+	// true if no Hide entry needs the replacer, so Hide can be used as is
+	hideStatic bool
+
 	logger *zap.Logger
 }
 
@@ -209,10 +217,31 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 		fsrv.IndexNames = defaultIndexNames
 	}
 
+	// a relative data or config directory sits under the working directory and
+	// holds private keys or the last saved configuration, so hide it
+	for _, dir := range []string{caddy.AppDataDir(), caddy.AppConfigDir()} {
+		if filepath.IsAbs(dir) {
+			continue
+		}
+		abs, err := caddy.FastAbs(dir)
+		if err != nil {
+			continue
+		}
+		if !slices.Contains(fsrv.Hide, abs) {
+			fsrv.Hide = append(fsrv.Hide, abs)
+		}
+	}
+
 	// for hide paths that are static (i.e. no placeholders), we can transform them into
 	// absolute paths before the server starts for very slight performance improvement
+	fsrv.hideStatic = true
 	for i, h := range fsrv.Hide {
-		if !strings.Contains(h, "{") && strings.Contains(h, separator) {
+		// the replacer also unescapes "\}", so look for both braces
+		if strings.ContainsAny(h, "{}") {
+			fsrv.hideStatic = false
+			continue
+		}
+		if strings.Contains(h, separator) {
 			if abs, err := caddy.FastAbs(h); err == nil {
 				fsrv.Hide[i] = abs
 			}
@@ -267,57 +296,6 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-const windowsShortNamePunctuation = "$%'-_@~`!(){}^#&"
-
-// possibleWindowsShortNamePart reports whether s could be part of an 8.3
-// alias. Extended characters are allowed when Windows' allowextchar behavior
-// is enabled, so non-ASCII characters must be accepted here to fail closed.
-func possibleWindowsShortNamePart(s string) bool {
-	for _, c := range s {
-		if c >= utf8.RuneSelf ||
-			(c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			strings.ContainsRune(windowsShortNamePunctuation, c) {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// hasWindowsShortName reports whether any component of p has the syntax of an
-// NTFS 8.3 short name. Both slash types separate components on Windows, which
-// also ignores trailing dots and spaces in each component.
-func hasWindowsShortName(p string) bool {
-	for _, component := range strings.FieldsFunc(p, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
-		component = strings.TrimRight(component, ". ")
-		base, extension, hasExtension := strings.Cut(component, ".")
-		if utf8.RuneCountInString(base) > 8 || !possibleWindowsShortNamePart(base) ||
-			(hasExtension && (utf8.RuneCountInString(extension) > 3 || !possibleWindowsShortNamePart(extension))) {
-			continue
-		}
-
-		tilde := strings.LastIndexByte(base, '~')
-		if tilde <= 0 || tilde == len(base)-1 {
-			continue
-		}
-		shortNameNumber := base[tilde+1:]
-		for _, c := range shortNameNumber {
-			if c < '0' || c > '9' {
-				shortNameNumber = ""
-				break
-			}
-		}
-		if shortNameNumber != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
@@ -327,7 +305,7 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			return caddyhttp.Error(http.StatusBadRequest, fmt.Errorf("illegal ADS path"))
 		}
 		// reject paths with "8.3" short names
-		if hasWindowsShortName(r.URL.Path) {
+		if caddyhttp.HasWindowsShortName(r.URL.Path) {
 			return caddyhttp.Error(http.StatusBadRequest, fmt.Errorf("illegal short name"))
 		}
 		// both of those could bypass file hiding or possibly leak information even if the file is not hidden
@@ -335,7 +313,10 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 	filesToHide := fsrv.transformHidePaths(repl)
 
-	root := repl.ReplaceAll(fsrv.Root, ".")
+	root, err := caddyhttp.ExpandRoot(r, fsrv.Root, ".")
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
 	fsName := repl.ReplaceAll(fsrv.FileSystem, "")
 
 	fileSystem, ok := fsrv.fsmap.Get(fsName)
@@ -343,8 +324,13 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		return caddyhttp.Error(http.StatusNotFound, fmt.Errorf("filesystem not found"))
 	}
 
-	// remove any trailing `/` as it breaks fs.ValidPath() in the stdlib
-	filename := strings.TrimSuffix(caddyhttp.SanitizedPathJoin(root, r.URL.Path), "/")
+	// remove any trailing separator as it breaks fs.ValidPath() in the stdlib,
+	// and Windows rejects it on a regular file; keep it on a root such as `/` or
+	// `C:\`, where removing it changes the target
+	filename := caddyhttp.SanitizedPathJoin(root, r.URL.Path)
+	if len(filename) > len(filepath.VolumeName(filename))+1 {
+		filename = strings.TrimSuffix(filename, separator)
+	}
 
 	if c := fsrv.logger.Check(zapcore.DebugLevel, "sanitized path join"); c != nil {
 		c.Write(
@@ -471,7 +457,20 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		}
 	}
 
+	// a trailing slash denotes a directory: path matchers don't see "/file/"
+	// as "/file", so serving the file here would bypass them
+	if !implicitIndexFile && strings.HasSuffix(caddyhttp.NormalizedPath(r.URL.Path, false), "/") {
+		if c := fsrv.logger.Check(zapcore.DebugLevel, "path with trailing slash is not a directory"); c != nil {
+			c.Write(
+				zap.String("request_path", r.URL.Path),
+				zap.String("filename", filename),
+			)
+		}
+		return fsrv.notFound(w, r, next)
+	}
+
 	var file fs.File
+	var sidecarEncoding string
 	respHeader := w.Header()
 
 	// etag is usually unset, but if the user knows what they're doing, let them override it
@@ -491,6 +490,9 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			continue
 		}
 		compressedFilename := filename + precompress.Suffix()
+		if fileHidden(compressedFilename, filesToHide) {
+			continue
+		}
 		compressedInfo, err := fs.Stat(fileSystem, compressedFilename)
 		if err != nil || compressedInfo.IsDir() {
 			if c := fsrv.logger.Check(zapcore.DebugLevel, "precompressed file not accessible"); c != nil {
@@ -513,15 +515,9 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			continue
 		}
 		defer file.Close()
-		respHeader.Set("Content-Encoding", ae)
 
-		// stdlib won't set Content-Length for non-range requests if Content-Encoding is set.
-		// see: https://github.com/caddyserver/caddy/issues/7040
-		// Setting the Range header manually will result in 206 Partial Content.
-		// see: https://github.com/caddyserver/caddy/issues/7250
-		if r.Header.Get("Range") == "" {
-			respHeader.Set("Content-Length", strconv.FormatInt(compressedInfo.Size(), 10))
-		}
+		// don't set the header yet, since an error may still be returned
+		sidecarEncoding = ae
 
 		// try to get the etag from pre computed files if an etag suffix list was provided
 		if etag == "" && fsrv.EtagFileExtensions != nil {
@@ -627,6 +623,16 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		w = statusOverrideResponseWriter{ResponseWriter: w, code: statusCodeOverride}
 	}
 
+	// this must wrap the status override, so that it sees
+	// the status code chosen by http.ServeContent
+	if sidecarEncoding != "" {
+		respHeader.Del("Content-Encoding") // may be set by an earlier handler
+		w = &sidecarResponseWriter{
+			ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
+			encoding:              sidecarEncoding,
+		}
+	}
+
 	// let the standard library do what it does best; note, however,
 	// that errors generated by ServeContent are written immediately
 	// to the response, so we cannot handle them (but errors there
@@ -689,8 +695,12 @@ func (fsrv *FileServer) mapDirOpenError(fileSystem fs.FS, originalErr error, nam
 		return originalErr
 	}
 
-	var pathErr *fs.PathError
-	if errors.As(originalErr, &pathErr) {
+	// a regular file used as a directory, e.g. /index.php/foo
+	if errors.Is(originalErr, syscall.ENOTDIR) {
+		return fs.ErrNotExist
+	}
+
+	if _, ok := errors.AsType[*fs.PathError](originalErr); ok {
 		return fs.ErrInvalid
 	}
 
@@ -712,9 +722,12 @@ func (fsrv *FileServer) mapDirOpenError(fileSystem fs.FS, originalErr error, nam
 }
 
 // transformHidePaths performs replacements for all the elements of fsrv.Hide and
-// makes them absolute paths (if they contain a path separator), then returns a
-// new list of the transformed values.
+// makes them absolute paths (if they contain a path separator), then returns the
+// transformed values. The returned list must not be modified.
 func (fsrv *FileServer) transformHidePaths(repl *caddy.Replacer) []string {
+	if fsrv.hideStatic {
+		return fsrv.Hide
+	}
 	hide := make([]string, len(fsrv.Hide))
 	for i := range fsrv.Hide {
 		hide[i] = repl.ReplaceAll(fsrv.Hide[i], "")
@@ -744,8 +757,21 @@ func fileHidden(filename string, hide []string) bool {
 	}
 
 	var components []string
+	var folded string
 
 	for _, h := range hide {
+		if !hasGlobMeta(h) {
+			// case-insensitive filesystems open other spellings of a literal
+			// entry as the same file
+			if folded == "" {
+				folded = foldCase(filename)
+			}
+			if literalHidden(foldCase(h), folded) {
+				return true
+			}
+			continue
+		}
+
 		if !strings.Contains(h, separator) {
 			// if there is no separator in h, then we assume the user
 			// wants to hide any files or folders that match that
@@ -777,6 +803,31 @@ func fileHidden(filename string, hide []string) bool {
 	}
 
 	return false
+}
+
+// literalHidden reports whether filename is the literal entry h or is inside
+// it, or, if h has no separator, has a path component named h.
+func literalHidden(h, filename string) bool {
+	if !strings.Contains(h, separator) {
+		return slices.Contains(strings.Split(filename, separator), h)
+	}
+	after, ok := strings.CutPrefix(filename, h)
+	return ok && (after == "" || strings.HasPrefix(after, separator))
+}
+
+// hasGlobMeta reports whether filepath.Match treats h as a pattern.
+func hasGlobMeta(h string) bool {
+	magic := `*?[\`
+	if runtime.GOOS == "windows" {
+		magic = `*?[`
+	}
+	return strings.ContainsAny(h, magic)
+}
+
+// foldCase maps the letter cases that case-insensitive filesystems treat as
+// the same name to one form.
+func foldCase(s string) string {
+	return strings.Map(func(r rune) rune { return unicode.ToLower(unicode.ToUpper(r)) }, s)
 }
 
 // notFound returns a 404 error or, if pass-thru is enabled,
@@ -816,13 +867,14 @@ func calculateEtag(d os.FileInfo) string {
 	if !usefulModTime(mtime) {
 		return ""
 	}
-	var sb strings.Builder
-	sb.WriteRune('"')
-	sb.WriteString(strconv.FormatInt(mtime.UnixNano(), 36))
-	sb.WriteRune('-')
-	sb.WriteString(strconv.FormatInt(d.Size(), 36))
-	sb.WriteRune('"')
-	return sb.String()
+	// Two base-36 int64 values, a separator and quotes need at most 31 bytes.
+	var buf [32]byte
+	b := append(buf[:0], '"')
+	b = strconv.AppendInt(b, mtime.UnixNano(), 36)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, d.Size(), 36)
+	b = append(b, '"')
+	return string(b)
 }
 
 // Finds the first corresponding etag file for a given file in the file system and return its content
@@ -848,15 +900,18 @@ func (fsrv *FileServer) getEtagFromFile(fileSystem fs.FS, filename string) (stri
 // redirect performs a redirect to a given path. The 'toPath' parameter
 // MUST be solely a path, and MUST NOT include a query.
 func redirect(w http.ResponseWriter, r *http.Request, toPath string) error {
-	for strings.HasPrefix(toPath, "//") {
+	toURL := &url.URL{Path: toPath}
+	for strings.HasPrefix(toURL.Path, "//") {
 		// prevent path-based open redirects
-		toPath = strings.TrimPrefix(toPath, "/")
+		toURL.Path = strings.TrimPrefix(toURL.Path, "/")
 	}
 	// preserve the query string if present
-	if r.URL.RawQuery != "" {
-		toPath += "?" + r.URL.RawQuery
-	}
-	http.Redirect(w, r, toPath, http.StatusPermanentRedirect) //nolint:gosec // toPath is a same-origin path and leading // is stripped above
+	toURL.RawQuery = r.URL.RawQuery
+
+	// String escapes the path, including backslashes, which browsers treat
+	// as slashes. With leading double slashes also stripped above, the
+	// redirect always stays on the same origin.
+	http.Redirect(w, r, toURL.String(), http.StatusPermanentRedirect) //nolint:gosec
 	return nil
 }
 
@@ -878,6 +933,23 @@ func (wr statusOverrideResponseWriter) WriteHeader(int) {
 // http.ResponseController to work correctly.
 func (wr statusOverrideResponseWriter) Unwrap() http.ResponseWriter {
 	return wr.ResponseWriter
+}
+
+// sidecarResponseWriter sets Content-Encoding only if http.ServeContent
+// serves the precompressed file, and not e.g. a 412. It can't be set before
+// then, because ServeContent omits Content-Length if there is an encoding.
+// See https://github.com/caddyserver/caddy/issues/7040.
+type sidecarResponseWriter struct {
+	*caddyhttp.ResponseWriterWrapper
+	encoding string
+}
+
+// WriteHeader is always called by http.ServeContent before writing the body.
+func (sw *sidecarResponseWriter) WriteHeader(code int) {
+	if code == http.StatusOK || code == http.StatusPartialContent {
+		sw.Header().Set("Content-Encoding", sw.encoding)
+	}
+	sw.ResponseWriterWrapper.WriteHeader(code)
 }
 
 var defaultIndexNames = []string{"index.html", "index.txt"}

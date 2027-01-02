@@ -2,12 +2,15 @@ package logging
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/internal"
 )
 
@@ -28,6 +31,67 @@ func TestIPMaskSingleValue(t *testing.T) {
 	out = f.Filter(zapcore.Field{String: "not-an-ip"})
 	if out.String != "not-an-ip" {
 		t.Fatalf("field has been filtered: %s", out.String)
+	}
+}
+
+func TestIPMaskInvalidCIDR(t *testing.T) {
+	for _, f := range []IPMaskFilter{
+		{IPv4MaskRaw: 33},
+		{IPv4MaskRaw: -1},
+		{IPv6MaskRaw: 129},
+		{IPv6MaskRaw: -8},
+	} {
+		if err := f.Provision(caddy.Context{}); err == nil {
+			t.Errorf("expected error for ipv4=%d ipv6=%d", f.IPv4MaskRaw, f.IPv6MaskRaw)
+		}
+	}
+
+	f := IPMaskFilter{IPv4MaskRaw: 32, IPv6MaskRaw: 128}
+	if err := f.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := f.Filter(zapcore.Field{String: "1.2.3.4, 2001:db8::1"})
+	if out.String != "1.2.3.4, 2001:db8::1" {
+		t.Fatalf("field changed with full masks: %s", out.String)
+	}
+}
+
+// An address family whose CIDR is not set must be masked entirely,
+// not logged as "<nil>" (see net.IP.Mask with a nil mask).
+func TestIPMaskUnsetFamily(t *testing.T) {
+	v4Only := IPMaskFilter{IPv4MaskRaw: 16}
+	if err := v4Only.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := v4Only.Filter(zapcore.Field{String: "1.2.3.4, 2001:db8::1, [2001:db8::1]:8080"})
+	if expected := "1.2.0.0, ::, [::]:8080"; out.String != expected {
+		t.Errorf("ipv4-only: expected %q, got %q", expected, out.String)
+	}
+
+	v6Only := IPMaskFilter{IPv6MaskRaw: 32}
+	if err := v6Only.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out = v6Only.Filter(zapcore.Field{String: "1.2.3.4, 1.2.3.4:80, 2001:db8::1"})
+	if expected := "0.0.0.0, 0.0.0.0:80, 2001:db8::"; out.String != expected {
+		t.Errorf("ipv6-only: expected %q, got %q", expected, out.String)
+	}
+}
+
+func TestIPMaskCaddyfile(t *testing.T) {
+	for input, expected := range map[string]IPMaskFilter{
+		"ip_mask":                {IPv4MaskRaw: 16, IPv6MaskRaw: 32},
+		"ip_mask 24":             {IPv4MaskRaw: 24, IPv6MaskRaw: 32},
+		"ip_mask 0 0":            {},
+		"ip_mask {\n ipv6 48\n}": {IPv4MaskRaw: 16, IPv6MaskRaw: 48},
+	} {
+		var actual IPMaskFilter
+		if err := actual.UnmarshalCaddyfile(caddyfile.NewTestDispenser(input)); err != nil {
+			t.Errorf("%s: %v", input, err)
+		}
+		if !reflect.DeepEqual(actual, expected) {
+			t.Errorf("%s: expected %+v, got %+v", input, expected, actual)
+		}
 	}
 }
 
@@ -102,6 +166,23 @@ func TestQueryFilterSingleValue(t *testing.T) {
 	out := f.Filter(zapcore.Field{String: "/path?foo=a&foo=b&bar=c&bar=d&baz=e&hash=hashed"})
 	if out.String != "/path?baz=e&foo=REDACTED&foo=REDACTED&hash=1a06df82" {
 		t.Fatalf("query parameters have not been filtered: %s", out.String)
+	}
+}
+
+func TestQueryFilterHashInRequestURI(t *testing.T) {
+	f := QueryFilter{[]queryFilterAction{
+		{replaceAction, "token", "REDACTED"},
+	}}
+
+	// A request-target has no fragment, so '#' is part of the query.
+	for uri, expected := range map[string]string{
+		"/path?x=1#&token=secret": "/path?token=REDACTED&x=1%23",
+		"/path?token=secret#%zz":  "/path",
+	} {
+		out := f.Filter(zapcore.Field{String: uri})
+		if out.String != expected {
+			t.Errorf("filtering %q: got %q, expected %q", uri, out.String, expected)
+		}
 	}
 }
 
@@ -230,6 +311,42 @@ func TestSetCookieFilterInvalidHeaderPassesThrough(t *testing.T) {
 	outval := out.Interface.(internal.LoggableStringArray)
 	if outval[0] != "not-a-cookie" {
 		t.Fatalf("invalid Set-Cookie line should pass through unchanged: got %q", outval[0])
+	}
+}
+
+func TestSetCookieFilterValueRejectedByParser(t *testing.T) {
+	f := SetCookieFilter{[]cookieFilterAction{
+		{replaceAction, "session", "REDACTED"},
+		{hashAction, "token", ""},
+		{deleteAction, "prefs", ""},
+	}}
+
+	// browsers accept these values, but http.ParseSetCookie rejects them
+	out := f.Filter(zapcore.Field{Interface: internal.LoggableStringArray{
+		`session={"id":"secret"}; Path=/; HttpOnly`,
+		`token=secret\x; Path=/`,
+		`prefs=sécret; Path=/`,
+		`other={"a":1}; Path=/`,
+		`session= "a\b" ; Path=/`,
+		`session=""; Path=/`,
+		`session`,
+	}})
+	outval := out.Interface.(internal.LoggableStringArray)
+	expected := internal.LoggableStringArray{
+		`session=REDACTED; Path=/; HttpOnly`,
+		"token=" + hash(`secret\x`) + "; Path=/",
+		`other={"a":1}; Path=/`,
+		`session= "REDACTED" ; Path=/`,
+		`session="REDACTED"; Path=/`,
+		`session`,
+	}
+	if len(outval) != len(expected) {
+		t.Fatalf("unexpected number of Set-Cookie values: got %q, want %q", outval, expected)
+	}
+	for i := range expected {
+		if outval[i] != expected[i] {
+			t.Fatalf("Set-Cookie entry %d has not been filtered correctly: got %q, want %q", i, outval[i], expected[i])
+		}
 	}
 }
 
@@ -553,5 +670,31 @@ func TestMultiRegexpFilterOverlappingPatterns(t *testing.T) {
 	expected := "my-SENSITIVE-end"
 	if out.String != expected {
 		t.Fatalf("field has not been filtered correctly: got %s, expected %s", out.String, expected)
+	}
+}
+
+type testObject map[string]string
+
+func (o testObject) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	for k, v := range o {
+		enc.AddString(k, v)
+	}
+	return nil
+}
+
+func TestFilterEncoderNestedObjectInTreeEncoder(t *testing.T) {
+	tree := zapcore.NewMapObjectEncoder()
+	fe := FilterEncoder{
+		Fields:  map[string]LogFieldFilter{"request>remote_ip": DeleteFilter{}},
+		wrapped: asEncoder(tree),
+	}
+
+	zap.Object("request", testObject{"remote_ip": "192.0.2.1", "host": "example.com"}).AddTo(fe)
+
+	if len(tree.Fields) != 1 {
+		t.Fatalf("expected only the request object at the top level, got %v", tree.Fields)
+	}
+	if got := tree.Fields["request"]; !reflect.DeepEqual(got, map[string]any{"host": "example.com"}) {
+		t.Errorf("unexpected request object %v", got)
 	}
 }

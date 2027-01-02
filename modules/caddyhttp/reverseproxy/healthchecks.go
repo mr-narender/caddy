@@ -16,6 +16,7 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -99,6 +100,9 @@ type ActiveHealthChecks struct {
 	Body string `json:"body,omitempty"`
 
 	// Whether to follow HTTP redirects in response to active health checks (default off).
+	// Only redirects to the same origin or to the configured Host header are followed.
+	// Cross-origin redirects are rejected because the health-check transport may contain
+	// credentials which cannot be safely removed from arbitrary transport modules.
 	FollowRedirects bool `json:"follow_redirects,omitempty"`
 
 	// How frequently to perform active health checks (default 30s).
@@ -181,6 +185,18 @@ func (a *ActiveHealthChecks) Provision(ctx caddy.Context, h *Handler) error {
 			if !a.FollowRedirects {
 				return http.ErrUseLastResponse
 			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// the backend may redirect to its own name, i.e. the configured Host
+			// header, but the request must still go to the same address
+			if strings.EqualFold(req.URL.Host, via[0].Host) {
+				req.Host, req.URL.Host = via[0].Host, via[0].URL.Host
+			}
+			if !sameURLOrigin(via[0].URL, req.URL) {
+				return fmt.Errorf("cross-origin active health check redirect from %s://%s to %s://%s is not allowed",
+					via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)
+			}
 			return nil
 		},
 	}
@@ -219,6 +235,26 @@ func (a *ActiveHealthChecks) Provision(ctx caddy.Context, h *Handler) error {
 	}
 
 	return nil
+}
+
+func sameURLOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // IsEnabled checks if the active health checks have
@@ -410,16 +446,23 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		u.Host = net.JoinHostPort(host, port)
 	}
 
-	// override health check schemes if applicable
+	// override health check schemes if applicable, based on the port
+	// the health check connects to (health_upstream may change it)
 	if hcsot, ok := h.Transport.(HealthCheckSchemeOverriderTransport); ok {
-		hcsot.OverrideHealthCheckScheme(u, port)
+		_, hcPort, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			hcPort = port
+		}
+		hcsot.OverrideHealthCheckScheme(u, hcPort)
 	}
 
 	// if we have a provisioned uri, use that, otherwise use
 	// the deprecated Path option
 	if h.HealthChecks.Active.uri != nil {
 		u.Path = h.HealthChecks.Active.uri.Path
+		u.RawPath = h.HealthChecks.Active.uri.RawPath
 		u.RawQuery = h.HealthChecks.Active.uri.RawQuery
+		u.ForceQuery = h.HealthChecks.Active.uri.ForceQuery
 	} else {
 		u.Path = h.HealthChecks.Active.Path
 	}
@@ -461,11 +504,21 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		}
 	}
 
+	// lazy, because usually nothing is logged as long as the upstream is healthy
+	logger := h.HealthChecks.Active.logger.WithLazy(
+		zap.String("upstream", networkAddr),
+		zap.Dict("request",
+			zap.String("method", req.Method),
+			zap.String("url", u.String()),
+			zap.String("host", req.Host),
+		),
+	)
+
 	markUnhealthy := func() {
 		// increment failures and then check if it has reached the threshold to mark unhealthy
 		err := upstream.countHealthFail(1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count active health failure"); c != nil {
+			if c := logger.Check(zapcore.ErrorLevel, "could not count active health failure"); c != nil {
 				c.Write(
 					zap.String("host", upstream.Dial),
 					zap.Error(err),
@@ -476,7 +529,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		if upstream.activeHealthFails() >= h.HealthChecks.Active.Fails {
 			// dispatch an event that the host newly became unhealthy
 			if upstream.setHealthy(false) {
-				h.events.Emit(h.ctx, "unhealthy", map[string]any{"host": hostAddr})
+				h.events.Emit(h.ctx, "unhealthy", map[string]any{"host": hostAddr, "addr": networkAddr})
 				upstream.resetHealth()
 			}
 		}
@@ -486,7 +539,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		// increment passes and then check if it has reached the threshold to be healthy
 		err := upstream.countHealthPass(1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count active health pass"); c != nil {
+			if c := logger.Check(zapcore.ErrorLevel, "could not count active health pass"); c != nil {
 				c.Write(
 					zap.String("host", upstream.Dial),
 					zap.Error(err),
@@ -496,10 +549,10 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		}
 		if upstream.activeHealthPasses() >= h.HealthChecks.Active.Passes {
 			if upstream.setHealthy(true) {
-				if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "host is up"); c != nil {
+				if c := logger.Check(zapcore.InfoLevel, "host is up"); c != nil {
 					c.Write(zap.String("host", hostAddr))
 				}
-				h.events.Emit(h.ctx, "healthy", map[string]any{"host": hostAddr})
+				h.events.Emit(h.ctx, "healthy", map[string]any{"host": hostAddr, "addr": networkAddr})
 				upstream.resetHealth()
 			}
 		}
@@ -508,7 +561,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// do the request, being careful to tame the response body
 	resp, err := h.HealthChecks.Active.httpClient.Do(req) //nolint:gosec // no SSRF
 	if err != nil {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "HTTP request failed"); c != nil {
+		if c := logger.Check(zapcore.InfoLevel, "HTTP request failed"); c != nil {
 			c.Write(
 				zap.String("host", hostAddr),
 				zap.Error(err),
@@ -530,7 +583,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// if status code is outside criteria, mark down
 	if h.HealthChecks.Active.ExpectStatus > 0 {
 		if !caddyhttp.StatusCodeMatches(resp.StatusCode, h.HealthChecks.Active.ExpectStatus) {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "unexpected status code"); c != nil {
+			if c := logger.Check(zapcore.InfoLevel, "unexpected status code"); c != nil {
 				c.Write(
 					zap.Int("status_code", resp.StatusCode),
 					zap.String("host", hostAddr),
@@ -540,7 +593,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 			return nil
 		}
 	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "status code out of tolerances"); c != nil {
+		if c := logger.Check(zapcore.InfoLevel, "status code out of tolerances"); c != nil {
 			c.Write(
 				zap.Int("status_code", resp.StatusCode),
 				zap.String("host", hostAddr),
@@ -554,7 +607,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	if h.HealthChecks.Active.bodyRegexp != nil {
 		bodyBytes, err := io.ReadAll(body)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "failed to read response body"); c != nil {
+			if c := logger.Check(zapcore.InfoLevel, "failed to read response body"); c != nil {
 				c.Write(
 					zap.String("host", hostAddr),
 					zap.Error(err),
@@ -564,9 +617,11 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 			return nil
 		}
 		if !h.HealthChecks.Active.bodyRegexp.Match(bodyBytes) {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "response body failed expectations"); c != nil {
+			if c := logger.Check(zapcore.InfoLevel, "response body failed expectations"); c != nil {
 				c.Write(
 					zap.String("host", hostAddr),
+					zap.Int("body_length", len(bodyBytes)),
+					zap.ByteString("body", bodyBytes[:min(len(bodyBytes), 256)]), // it could be a long error page
 				)
 			}
 			markUnhealthy()
@@ -598,7 +653,7 @@ func (h *Handler) countFailure(upstream *Upstream) {
 	// count failure immediately
 	err := upstream.Host.countFail(1)
 	if err != nil {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count failure"); c != nil {
+		if c := h.HealthChecks.Passive.logger.Check(zapcore.ErrorLevel, "could not count failure"); c != nil {
 			c.Write(
 				zap.String("host", upstream.Dial),
 				zap.Error(err),
@@ -611,7 +666,7 @@ func (h *Handler) countFailure(upstream *Upstream) {
 	go func(host *Host, failDuration time.Duration) {
 		defer func() {
 			if err := recover(); err != nil {
-				if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "passive health check failure forgetter panicked"); c != nil {
+				if c := h.HealthChecks.Passive.logger.Check(zapcore.ErrorLevel, "passive health check failure forgetter panicked"); c != nil {
 					c.Write(
 						zap.Any("error", err),
 						zap.ByteString("stack", debug.Stack()),
@@ -629,7 +684,7 @@ func (h *Handler) countFailure(upstream *Upstream) {
 		}
 		err := host.countFail(-1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not forget failure"); c != nil {
+			if c := h.HealthChecks.Passive.logger.Check(zapcore.ErrorLevel, "could not forget failure"); c != nil {
 				c.Write(
 					zap.String("host", upstream.Dial),
 					zap.Error(err),

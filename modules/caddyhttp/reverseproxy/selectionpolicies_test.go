@@ -16,12 +16,17 @@ package reverseproxy
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -126,8 +131,43 @@ func TestWeightedRoundRobinPolicy(t *testing.T) {
 	pool[1].countRequest(1)
 	pool[1].MaxRequests = 1
 	h = wrrPolicy.Select(pool, req, nil)
-	if h != pool[2] {
-		t.Error("Expected to skip full host.")
+	if h != pool[0] {
+		t.Error("Expected to use the weights of the available hosts.")
+	}
+}
+
+func TestWeightedRoundRobinPolicyFewerWeightsThanUpstreams(t *testing.T) {
+	pool := testPool()
+	wrrPolicy := WeightedRoundRobinSelection{
+		Weights:     []int{1, 1},
+		totalWeight: 2,
+	}
+	req, _ := http.NewRequest("GET", "/", nil)
+
+	pool[0].setHealthy(false)
+	for i := 0; i < 4; i++ {
+		h := wrrPolicy.Select(pool, req, nil)
+		if h != pool[1] {
+			t.Fatalf("Selection %d: got %v, want the only available weighted host %v", i+1, h, pool[1])
+		}
+	}
+}
+
+func TestWeightedRoundRobinPolicySingleWeight(t *testing.T) {
+	pool := testPool()
+	wrrPolicy := WeightedRoundRobinSelection{
+		Weights:     []int{1},
+		totalWeight: 1,
+	}
+	req, _ := http.NewRequest("GET", "/", nil)
+
+	if h := wrrPolicy.Select(pool, req, nil); h != pool[0] {
+		t.Errorf("got %v, want the only weighted host %v", h, pool[0])
+	}
+
+	pool[0].setHealthy(false)
+	if h := wrrPolicy.Select(pool, req, nil); h != nil {
+		t.Errorf("got %v, want nil when the only weighted host is unavailable", h)
 	}
 }
 
@@ -621,6 +661,22 @@ func TestQueryHashPolicy(t *testing.T) {
 	}
 }
 
+func TestHeaderHashPolicyHostIsCaseInsensitive(t *testing.T) {
+	pool := testPool()
+	want := HeaderHashSelection{Field: "Host", fallback: FirstSelection{}}
+
+	for _, field := range []string{"host", "HOST"} {
+		policy := HeaderHashSelection{Field: field, fallback: FirstSelection{}}
+		for i := range 20 {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			request.Host = fmt.Sprintf("site%d.example.com", i)
+			if got, want := policy.Select(pool, request, nil), want.Select(pool, request, nil); got != want {
+				t.Errorf("field %q with host %s: got upstream %s, want %s", field, request.Host, got.Dial, want.Dial)
+			}
+		}
+	}
+}
+
 func TestURIHashPolicy(t *testing.T) {
 	pool := testPool()
 	uriPolicy := URIHashSelection{}
@@ -696,6 +752,19 @@ func TestLeastRequests(t *testing.T) {
 
 	if result != pool[0] {
 		t.Error("Least request should return pool[0]")
+	}
+}
+
+func TestLeastRequestsAllBusy(t *testing.T) {
+	pool := testPool()
+	pool[0].countRequest(30)
+	pool[1].countRequest(1)
+	pool[2].countRequest(20)
+
+	for i := 0; i < 100; i++ {
+		if result := leastRequests(pool); result != pool[1] {
+			t.Fatalf("iteration %d: got %v, want the least loaded host %v", i, result, pool[1])
+		}
 	}
 }
 
@@ -958,5 +1027,195 @@ func TestCookieHashPolicyWithSecret(t *testing.T) {
 	cookieHashPolicy.Select(pool, request, w)
 	if len(w.Result().Cookies()) == 0 {
 		t.Error("Expected a new cookie to be set for a non-matching value")
+	}
+}
+
+func TestWeightedRoundRobinPolicyAvailableWeights(t *testing.T) {
+	pool := testPool()
+	pool[1].setHealthy(false)
+	policy := WeightedRoundRobinSelection{Weights: []int{1, 8, 3}, totalWeight: 12}
+	counts := make(map[*Upstream]int)
+	for i := 0; i < 12; i++ {
+		counts[policy.Select(pool, nil, nil)]++
+	}
+	if counts[pool[0]] != 3 || counts[pool[2]] != 9 || len(counts) != 2 {
+		t.Fatalf("Expected a 1:3 distribution among available hosts, got %v", counts)
+	}
+}
+
+func TestHashSelectionForwardsResponseWriterToFallback(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	cookieFallback := caddyconfig.JSONModuleObject(CookieHashSelection{
+		FallbackRaw: caddyconfig.JSONModuleObject(FirstSelection{}, "policy", "first", nil),
+	}, "policy", "cookie", nil)
+
+	queryPolicy := &QueryHashSelection{
+		Key:         "shard",
+		FallbackRaw: cookieFallback,
+	}
+	if err := queryPolicy.Provision(ctx); err != nil {
+		t.Fatalf("provisioning QueryHashSelection: %v", err)
+	}
+
+	headerPolicy := &HeaderHashSelection{
+		Field:       "X-Tenant",
+		FallbackRaw: cookieFallback,
+	}
+	if err := headerPolicy.Provision(ctx); err != nil {
+		t.Fatalf("provisioning HeaderHashSelection: %v", err)
+	}
+
+	nestedPolicy := &HeaderHashSelection{
+		Field: "X-Tenant",
+		FallbackRaw: caddyconfig.JSONModuleObject(QueryHashSelection{
+			Key:         "shard",
+			FallbackRaw: cookieFallback,
+		}, "policy", "query", nil),
+	}
+	if err := nestedPolicy.Provision(ctx); err != nil {
+		t.Fatalf("provisioning nested HeaderHashSelection: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		selector   Selector
+		target     string
+		headers    map[string]string
+		allDown    bool
+		wantCookie bool
+	}{
+		{
+			name:       "query missing falls back to cookie",
+			selector:   queryPolicy,
+			target:     "/test",
+			wantCookie: true,
+		},
+		{
+			name:       "query empty falls back to cookie",
+			selector:   queryPolicy,
+			target:     "/test?shard=",
+			wantCookie: true,
+		},
+		{
+			name:       "query present hashes without cookie fallback",
+			selector:   queryPolicy,
+			target:     "/test?shard=alpha",
+			wantCookie: false,
+		},
+		{
+			name:       "header missing falls back to cookie",
+			selector:   headerPolicy,
+			target:     "/test",
+			wantCookie: true,
+		},
+		{
+			name:       "header present hashes without cookie fallback",
+			selector:   headerPolicy,
+			target:     "/test",
+			headers:    map[string]string{"X-Tenant": "acme"},
+			wantCookie: false,
+		},
+		{
+			name:       "nested header to query to cookie forwards writer",
+			selector:   nestedPolicy,
+			target:     "/test",
+			wantCookie: true,
+		},
+		{
+			name:       "fallback sets no cookie when all upstreams unavailable",
+			selector:   headerPolicy,
+			target:     "/test",
+			allDown:    true,
+			wantCookie: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool()
+			if tc.allDown {
+				for _, u := range pool {
+					u.setHealthy(false)
+				}
+			}
+
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+
+			got := tc.selector.Select(pool, req, rec)
+			cookies := rec.Result().Cookies()
+
+			if tc.allDown {
+				if got != nil {
+					t.Fatalf("expected nil upstream when all are unhealthy, got %v", got)
+				}
+				if len(cookies) != 0 {
+					t.Fatalf("expected no cookies when no upstream is available, got %d", len(cookies))
+				}
+				return
+			}
+
+			if got == nil {
+				t.Fatal("expected an available upstream, got nil")
+			}
+			if tc.wantCookie {
+				if got != pool[0] {
+					t.Errorf("expected fallback first upstream %s, got %s", pool[0], got)
+				}
+				if len(cookies) != 1 || cookies[0].Name != "lb" {
+					t.Fatalf("expected one 'lb' cookie to be set, got %v", cookies)
+				}
+			} else if len(cookies) != 0 {
+				t.Fatalf("expected no cookie to be set, got %v", cookies)
+			}
+		})
+	}
+}
+
+func TestCookieHashPolicyMaxAge(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	for i, tc := range []struct {
+		maxAge  string
+		expect  int
+		wantErr bool
+	}{
+		{maxAge: "1s", expect: 1},
+		{maxAge: "1h", expect: 3600},
+		{maxAge: "500ms", wantErr: true},
+		{maxAge: "0s", wantErr: true},
+		{maxAge: "-1h", wantErr: true},
+	} {
+		var policy CookieHashSelection
+		err := policy.UnmarshalCaddyfile(caddyfile.NewTestDispenser("cookie {\n\tmax_age " + tc.maxAge + "\n}"))
+		if (err != nil) != tc.wantErr {
+			t.Errorf("Test %d: wantErr=%v, got: %v", i, tc.wantErr, err)
+		}
+		if err != nil {
+			continue
+		}
+		if err := policy.Provision(ctx); err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+
+		w := httptest.NewRecorder()
+		policy.Select(testPool(), httptest.NewRequest(http.MethodGet, "/", nil), w)
+		if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge != tc.expect {
+			t.Errorf("Test %d: expected one cookie with Max-Age=%d, got %v", i, tc.expect, cookies)
+		}
+	}
+}
+
+// Clients would be sent to different upstreams if this changes.
+func TestHashIsStable(t *testing.T) {
+	const upstream = "10.0.0.1:8080"
+	for _, key := range []string{"", "192.168.1.100", strings.Repeat("/long/key", 50)} {
+		if got, want := hash(xxhash.New(), upstream, key), xxhash.Sum64String(upstream+key); got != want {
+			t.Errorf("hash of %q and %q = %d, want %d", upstream, key, got, want)
+		}
 	}
 }
